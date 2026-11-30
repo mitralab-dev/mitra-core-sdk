@@ -2,7 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
-## Unreleased
+## 0.3.12
+
+This release carries the `GOOGLE` provider for the Antigravity API key, as types and an accepted
+value only (the Copilot keeps it behind a flag), and the chat resilience for the Crew: history by
+turn and without the subagent's rows, the session reopen and the delivery notice (#161, #158).
 
 - Added `GOOGLE` to the known values of `CopilotProvider`. Types only: a Gemini API key and a Google account are connected by the
   existing methods of `agentCredentials` and `agentConnections` (`saveApiKey`, `startOAuth`,
