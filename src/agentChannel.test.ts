@@ -3,6 +3,7 @@ import {
   AgentDirectChannel,
   boxRoute,
   isChannelHostAllowed,
+  sleep,
   type AgentFetch,
   type AgentWebSocketConstructor,
 } from "./agentChannel"
@@ -432,7 +433,7 @@ describe("Agent direct channel", () => {
     expect(tasks.sendInput).not.toHaveBeenCalled()
   })
 
-  it("does not redial a socket another open superseded, and reopens without a replay", async () => {
+  it("does not redial a socket another open superseded, and the session reopens with the replay", async () => {
     const tasks = createTasks(offer(BOX_URL, 2))
     const { session, raw } = open(tasks)
 
@@ -442,7 +443,8 @@ describe("Agent direct channel", () => {
     FakeWebSocket.last().drop(4409)
 
     await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2))
-    expect(FakeWebSocket.last().sent).toEqual([])
+    FakeWebSocket.last().receive("hello", { threadId: "thread-1", lastSequence: 3 })
+    expect(FakeWebSocket.last().sent).toEqual([{ type: "replay", fromSequence: 3 }])
     expect(raw.some((event) => event.type === "channelReconnecting")).toBe(false)
   })
 
@@ -3211,5 +3213,22 @@ describe("Agent direct channel with a history page that starts after the running
 
     expect(session.history.map((item) => item.id)).toEqual(["r1", "r2", "r3", "live:user:cm-n"])
     session.close()
+  })
+})
+
+describe("sleep", () => {
+  it("takes its abort listener off the signal when it ends on time", async () => {
+    vi.useFakeTimers()
+    try {
+      const abort = new AbortController()
+      const removed = vi.spyOn(abort.signal, "removeEventListener")
+      const slept = sleep(1_000, abort.signal)
+      await vi.advanceTimersByTimeAsync(1_000)
+      await slept
+
+      expect(removed).toHaveBeenCalledWith("abort", expect.any(Function))
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
