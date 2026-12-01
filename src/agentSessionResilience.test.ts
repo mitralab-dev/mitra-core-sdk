@@ -673,6 +673,64 @@ describe("Crew 5: a drop while a turn runs", () => {
 
     await expect(result).resolves.toMatchObject({ content: "Hello world", reason: "stop" })
   })
+
+  it("keeps apart two turns a replay brings together before the reopen resolves", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const turnEnds: string[] = []
+    session.on("turnEnd", ({ content }) => turnEnds.push(content))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hello ", ...turn })
+    source.goOffline()
+    live.drop(new Error("network"))
+    // In one replay: the end of this turn and the start of the next one, another client's.
+    const next = { lifecycle: { turnId: "turn-2" } }
+    live.write("textDelta", { text: "world", ...turn })
+    live.write("stepFinish", { reason: "stop", ...turn })
+    live.write("stepStart", next)
+    live.write("textDelta", { text: "Next", ...next })
+    source.goOnline()
+
+    await expect(result).resolves.toMatchObject({ content: "Hello world", reason: "stop" })
+    await vi.waitFor(() => expect(session.content).toBe("Next"))
+    expect(session.status).toBe("streaming")
+    expect(turnEnds).toEqual(["Hello world"])
+  })
+
+  it("reconnects again when the reopened stream ends before its open resolves", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hello ", ...turn })
+    // The next open replays and its stream ends before the open resolves, as HTTP can.
+    const open = source.open.bind(source)
+    vi.spyOn(source, "open").mockImplementationOnce(async (...args) => {
+      const connection = await open(...args)
+      args[1].onDisconnect(new Error("stream ended"))
+      return connection
+    })
+    live.drop(new Error("close 4409"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(3), { timeout: 3_000 })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    live.write("textDelta", { text: "world", ...turn })
+    live.write("stepFinish", { reason: "stop", ...turn })
+
+    await expect(result).resolves.toMatchObject({ content: "Hello world", reason: "stop" })
+  })
 })
 
 describe("Crew 3: a send while the network is down", () => {
