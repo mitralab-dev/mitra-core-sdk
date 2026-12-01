@@ -382,21 +382,22 @@ describe("Crew 5: a send after the channel dropped with the chat idle", () => {
 
 describe("Crew 5: a drop while a turn runs", () => {
   // The box keeps every frame in its log and replays, on an open that asks for it, the frames
-  // after the cursor; an open that asks for nothing goes on from now, as a box does.
-  function box(source: FakeEventSource) {
+  // after the cursor; an open that asks for nothing goes on from now, as a box does. With
+  // `replays` false the open is the Copilot's stream a declined box falls back to: no replay.
+  function box(source: FakeEventSource, replays = true) {
     const log: AgentTaskEvent[] = []
     let connected = true
     const open = source.open.bind(source)
     vi.spyOn(source, "open").mockImplementation(async (...args) => {
       const connection = await open(...args)
       connected = true
-      const cursor = args[4] as { sequence: number } | undefined
+      const cursor = replays ? (args[4] as { sequence: number } | undefined) : undefined
       if (cursor) {
         for (const frame of log) {
           if ((frame.sequence ?? 0) > cursor.sequence) args[1].onEvent(frame)
         }
       }
-      return connection
+      return { ...connection, replays: cursor !== undefined }
     })
     return {
       write(type: string, payload: Record<string, unknown>): void {
@@ -617,6 +618,7 @@ describe("Crew 5: a drop while a turn runs", () => {
     live.write("textDelta", { text: "Hello ", ...turn })
     live.drop(new Error("close 4409"))
     await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    await new Promise((resolve) => setTimeout(resolve, 0))
     // The closing row of the turn before lands only now, and this turn's row not yet (dev,
     // 2026-12-01: the turn ended with the text of the one before).
     rows.push(row("late", "AGENT", "TEXT", { usage: { inputTokens: 1, outputTokens: 1 } }))
@@ -624,6 +626,28 @@ describe("Crew 5: a drop while a turn runs", () => {
     live.write("stepFinish", { reason: "stop", ...turn })
 
     await expect(result).resolves.toMatchObject({ content: "Hello world", reason: "stop" })
+  })
+
+  it("ends from the history a turn that ended during the drop when the reopen has no replay", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source, false)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hel", ...turn })
+    live.drop(new Error("close 4409"))
+    // The turn ends while the channel is down, and the reopen takes no cursor.
+    live.write("textDelta", { text: "lo", ...turn })
+    live.write("stepFinish", { reason: "stop", ...turn })
+    rows.push(row("u2", "USER"), closingRow("Hello"))
+
+    await expect(result).resolves.toMatchObject({ content: "Hello" })
+    expect(session.status).toBe("idle")
   })
 })
 

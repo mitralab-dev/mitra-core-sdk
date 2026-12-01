@@ -5,6 +5,7 @@ import {
   newClientMessageId,
   sleep,
   type AgentDirectChannelOptions,
+  type ReplayingConnection,
 } from "./agentChannel"
 import { AgentTaskTurnError } from "./agentTurnError"
 import type { AgentTasksModule } from "./modules/agentTasks"
@@ -1061,6 +1062,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
     Set<(payload: unknown) => void>
   >()
   private connection: AgentTaskEventConnection | null = null
+  // The open channel is the box's, asked for the replay from a cursor (`ReplayingConnection`).
+  private connectionReplays = false
   private connectionAbort: AbortController | null = null
   private connectionPromise: Promise<void> | null = null
   private openingPromise: Promise<boolean> | null = null
@@ -2039,6 +2042,10 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this.openingCursor = undefined
     // Opened with no cursor, the channel goes on from a point this session does not know.
     this.heardCursor = historyCursor
+    // Until the open says it replays, a running turn's reopen may have missed frames for good:
+    // the Copilot's stream a box falls back to takes no cursor.
+    const gapsBefore = this.heardWithGaps
+    if (turnRunning && this.recoveryUsed) this.heardWithGaps = true
     this.connectionPromise = source
       .open(
         this._taskId,
@@ -2059,6 +2066,10 @@ class CoreAgentTaskSession implements AgentTaskSession {
         }
         this.connection = connection
         this.connectedAt = Date.now()
+        this.connectionReplays =
+          historyCursor !== undefined &&
+          (connection as Partial<ReplayingConnection>).replays === true
+        if (this.connectionReplays) this.heardWithGaps = gapsBefore
       })
       .finally(() => {
         this.connectionPromise = null
@@ -2106,6 +2117,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
   private handleDisconnect(error?: unknown): void {
     const connectedAt = this.connectedAt
     this.connection = null
+    this.connectionReplays = false
     this.connectionAbort = null
     this.connectedAt = undefined
     if (this.isClosed()) return
@@ -2164,7 +2176,6 @@ class CoreAgentTaskSession implements AgentTaskSession {
     // Reopened without it, the channel went on from now: deltas went missing until the turn's
     // end and a stop's terminal was lost (dev, 2026-11-30).
     const replayFrom = attempt > 0 ? this.heardCursor : undefined
-    if (attempt > 0 && replayFrom === undefined) this.heardWithGaps = true
     // Only a channel that cannot be opened gives the turn up, and only from the recovery in
     // charge: a newer one may be reopening it already.
     try {
@@ -2175,7 +2186,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       return
     }
     if (generation === this.recoveryGeneration) this.historyBehind = false
-    if (replayFrom !== undefined) {
+    if (replayFrom !== undefined && this.connectionReplays) {
       // The replay brings what the drop missed and the turn's end live: the history is read once,
       // for `history`, and ends nothing. Read every second until the end (dev: 49 reads, each a
       // `historyLoaded`), it also took a late row of the turn before as this turn's answer.
