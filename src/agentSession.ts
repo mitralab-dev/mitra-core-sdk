@@ -2052,6 +2052,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
     if (decidesReplay) this.replayUndecided = true
     // Whether the stream this open got, even one that ended at once, replayed from the cursor.
     let openedWithoutReplay = false
+    // A drop heard while the frames wait is handled after them, for the turn they leave running.
+    let dropBeforeReplay: { error: unknown } | undefined
     this.connectionPromise = source
       .open(
         this._taskId,
@@ -2060,7 +2062,10 @@ class CoreAgentTaskSession implements AgentTaskSession {
             if (this.replayUndecided) this.framesBeforeReplay.push(event)
             else this.handleEvent(event)
           },
-          onDisconnect: (error) => this.handleDisconnect(error),
+          onDisconnect: (error) => {
+            if (this.replayUndecided) dropBeforeReplay = { error }
+            else this.handleDisconnect(error)
+          },
         },
         abort.signal,
         this.options.transport,
@@ -2080,7 +2085,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
         // A stream that ended before its open resolved (HTTP reads it with microtasks only) already
         // told the session it dropped: kept, the session would follow a dead link with nothing to
         // say so.
-        if (this.connectionAbort !== abort) {
+        if (this.connectionAbort !== abort || dropBeforeReplay) {
           connection.close()
           return
         }
@@ -2096,6 +2101,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
         const frames = this.framesBeforeReplay
         this.framesBeforeReplay = []
         if (!this.isClosed()) for (const frame of frames) this.handleEvent(frame)
+        if (dropBeforeReplay) this.handleDisconnect(dropBeforeReplay.error)
       })
     return this.connectionPromise
   }

@@ -731,6 +731,49 @@ describe("Crew 5: a drop while a turn runs", () => {
 
     await expect(result).resolves.toMatchObject({ content: "Hello world", reason: "stop" })
   })
+
+  it("reconnects for the next turn when the stream drops while the replay ends one and starts another", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const turnEnds: string[] = []
+    session.on("turnEnd", ({ content }) => turnEnds.push(content))
+
+    const result = session.sendAndWait("long task")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Running", ...turn })
+    const open = source.open.bind(source)
+    vi.spyOn(source, "open").mockImplementationOnce(async (...args) => {
+      const connection = await open(...args)
+      args[1].onDisconnect(new Error("stream ended"))
+      return connection
+    })
+    source.goOffline()
+    live.drop(new Error("network"))
+    // The replay stops this turn and starts the next, and the stream drops before the open
+    // resolves.
+    const next = { lifecycle: { turnId: "turn-2" } }
+    live.write("stepFinish", {
+      reason: "interrupted",
+      lifecycle: { turnId: "turn-1", terminal: true, interruptTerminal: true },
+    })
+    live.write("stepStart", next)
+    live.write("textDelta", { text: "Next ", ...next })
+    source.goOnline()
+
+    await expect(result).resolves.toMatchObject({ content: "Running", reason: "interrupted" })
+    await vi.waitFor(() => expect(source.observers).toHaveLength(3))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    live.write("textDelta", { text: "turn", ...next })
+    live.write("stepFinish", { reason: "stop", ...next })
+
+    await vi.waitFor(() => expect(turnEnds).toEqual(["Running", "Next turn"]))
+    expect(session.status).toBe("idle")
+  })
 })
 
 describe("Crew 3: a send while the network is down", () => {
