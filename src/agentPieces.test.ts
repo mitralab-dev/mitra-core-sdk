@@ -51,7 +51,15 @@ class BoxSocket {
       if (BoxSocket.hello) {
         this.deliver({ type: "hello", payload: BoxSocket.hello, sequence: 0, timestamp: 0 })
       }
+      if (!this.replayed) this.stateSent()
     })
+  }
+
+  private replayed = false
+
+  // The box closes what it sends a connection, after the replay when one is asked for.
+  private stateSent(): void {
+    this.onmessage?.({ data: JSON.stringify({ type: "stateSent", payload: {}, timestamp: 0 }) })
   }
 
   send(data: string): void {
@@ -60,6 +68,8 @@ class BoxSocket {
     if (message.type !== "replay") return
     const from = message.fromSequence as number
     for (const frame of BoxSocket.log) if (frame.sequence > from) this.deliver(logged(frame))
+    this.replayed = true
+    this.stateSent()
   }
 
   deliver(frame: Frame): void {

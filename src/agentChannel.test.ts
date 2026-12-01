@@ -102,6 +102,14 @@ class FakeWebSocket {
 
 const WebSocketImpl = FakeWebSocket as unknown as AgentWebSocketConstructor
 
+// The box ends what it sends a new connection with `stateSent`: an open by taskId waits for it.
+async function boxStateSent(): Promise<FakeWebSocket> {
+  await vi.waitFor(() => expect(FakeWebSocket.last().readyState).toBe(1))
+  const socket = FakeWebSocket.last()
+  socket.receive("stateSent")
+  return socket
+}
+
 class FallbackSource implements AgentTaskEventSource {
   readonly observers: AgentTaskEventObserver[] = []
   readonly transports: (AgentSessionTransport | undefined)[] = []
@@ -700,6 +708,7 @@ describe("Agent direct channel", () => {
     const session = manager.session({ taskId: "task-1" })
 
     session.send("hello")
+    await boxStateSent()
     await vi.waitFor(() => expect(FakeWebSocket.last().sent).toHaveLength(1))
     expect(tasks.channel).toHaveBeenCalledWith("task-1")
     expect(tasks.sendInput).not.toHaveBeenCalled()
@@ -3040,6 +3049,7 @@ describe("Agent direct channel on a second tab of a chat with a turn running", (
     const session = manager.session({ taskId: "task-1" })
     const turnEnds: string[] = []
     session.on("turnEnd", ({ reason, content }) => turnEnds.push(`${reason}:${content}`))
+    await boxStateSent()
     await vi.waitFor(() => expect(session.status).toBe("idle"))
 
     const result = session.sendAndWait("Then birds", { mode: "queue" })
@@ -3091,8 +3101,8 @@ describe("Agent direct channel on a second tab of a chat with a turn running", (
     const turnEnds: string[] = []
     session.on("turnStart", turnStarts)
     session.on("turnEnd", ({ reason, content }) => turnEnds.push(`${reason}:${content}`))
+    const socket = await boxStateSent()
     await vi.waitFor(() => expect(session.status).toBe("idle"))
-    const socket = FakeWebSocket.last()
     // The message waits on the turn baseline while the replay says a turn runs.
     let releaseBaseline!: () => void
     tasks.listMessages.mockImplementationOnce(

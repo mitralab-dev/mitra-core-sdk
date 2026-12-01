@@ -41,6 +41,9 @@ const RECONCILE_DELAY_MS = 1_000
 // A running turn's channel is reopened on every drop: at once, then 1, 2, 4... s up to this.
 const RECONNECT_BASE_DELAY_MS = 1_000
 const MAX_RECONNECT_DELAY_MS = 30_000
+// A box older than the `stateSent` frame never says its state is over: the open stops waiting
+// for it after this and goes on as it did before the frame existed.
+const BOX_STATE_TIMEOUT_MS = 2_000
 // Every read of the chat's history counts only the chat's own rows, and the subagent's rows of the
 // same stretch come with them: counted, they filled the newest page and the chat opened empty
 // (Crew, 0.3.10: 47 of 50 rows). A Copilot that ignores `count` counts every row, as in 0.3.11.
@@ -1133,6 +1136,12 @@ class CoreAgentTaskSession implements AgentTaskSession {
   private readonly subagentsById = new Map<string, AgentSubagent>()
   private readonly subagentSequences = new Map<string, number>()
   private queueItems: AgentQueueItem[] = []
+  // The ids the box put in T3's queue on the connection it opened last, kept until its
+  // `stateSent`: what the session holds and the box did not report left the queue while nothing
+  // here heard it. Null once settled, or with no connection to settle.
+  private reportedQueueIds: Set<string> | null = null
+  private boxStateHeard = false
+  private boxStateWaiter: (() => void) | null = null
   private _backgroundTasks: readonly AgentBackgroundTask[] = []
   /** The text of each message this session sent, by its `clientMessageId`. */
   private readonly sentTexts = new Map<string, string>()
@@ -1657,6 +1666,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this.connectionAbort = null
     this.connection?.close()
     this.connection = null
+    this.settleBoxStateWait()
     this.nextRecoveryGeneration()
     for (const delivery of this.deliveries.values()) clearTimeout(delivery.timer)
     this.deliveries.clear()
@@ -1677,6 +1687,11 @@ class CoreAgentTaskSession implements AgentTaskSession {
       this.openingCursor = historyCursorOf(this._history)
       await this.ensureChannel()
       if (this.isClosed()) return false
+      // The box's open resolves on the socket's open, before its hello, replay and state: idle
+      // then showed an empty queue that filled a moment later (Crew). The Copilot's stream never
+      // sends the frame and is not waited for.
+      if (this.connection && "replays" in this.connection) await this.boxState()
+      if (this.isClosed()) return false
       // The replay may have opened the turn that runs on the box.
       if (this._status === "opening") this.setStatus("idle")
       return true
@@ -1686,6 +1701,49 @@ class CoreAgentTaskSession implements AgentTaskSession {
       this.setStatus("error")
       return false
     }
+  }
+
+  private boxState(): Promise<void> {
+    if (this.boxStateHeard) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        this.boxStateWaiter = null
+        resolve()
+      }
+      const timer = setTimeout(done, BOX_STATE_TIMEOUT_MS)
+      this.boxStateWaiter = done
+    })
+  }
+
+  private settleBoxStateWait(): void {
+    this.boxStateWaiter?.()
+  }
+
+  private expectBoxState(): void {
+    this.boxStateHeard = false
+    this.reportedQueueIds = new Set()
+  }
+
+  private noteReportedQueued(payload: Record<string, unknown> | null): void {
+    const id = payload?.clientMessageId ?? asObject(payload?.lifecycle)?.clientMessageId
+    if (typeof id !== "string" || typeof payload?.position !== "number") return
+    if (payload.cancelled !== true) this.reportedQueueIds?.add(id)
+  }
+
+  // Only the queue is settled: the box does not send again the subagents that ended.
+  private boxStateSent(): void {
+    this.boxStateHeard = true
+    const reported = this.reportedQueueIds
+    this.reportedQueueIds = null
+    if (reported) {
+      const kept = this.queueItems.filter((item) => reported.has(item.id))
+      if (kept.length !== this.queueItems.length) {
+        this.queueItems = kept
+        this.emit("queueChange", { queue: this.queue })
+      }
+    }
+    this.settleBoxStateWait()
   }
 
   private startDispatch(
@@ -2044,6 +2102,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this.openingCursor = undefined
     // Opened with no cursor, the channel goes on from a point this session does not know.
     this.heardCursor = historyCursor
+    this.expectBoxState()
     // Only the open says whether a running turn's reopen replays: the Copilot's stream a box falls
     // back to takes no cursor, and then what the drop missed is only in the history.
     const decidesReplay = turnRunning && this.recoveryUsed
@@ -2147,6 +2206,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this.connectionReplays = false
     this.connectionAbort = null
     this.connectedAt = undefined
+    this.settleBoxStateWait()
     if (this.isClosed()) return
     // Unless the turn's recovery opens it again, nothing hears the box until the next send opens
     // the channel, and the box may run a turn meanwhile (the next queued message, a routine):
@@ -2428,9 +2488,20 @@ class CoreAgentTaskSession implements AgentTaskSession {
   }
 
   private handleEvent(event: AgentTaskEvent): void {
+    // The box's own mark to this client, out of its log: never an event of the session.
+    if (event.type === "stateSent") {
+      this.boxStateSent()
+      return
+    }
+    // The channel's own redial of a running turn is a new connection too. Not the hello: the
+    // channel hands it over only after asking for the replay, which the box may answer first.
+    if (event.type === "channelReconnecting") this.expectBoxState()
     this.emit("raw", event)
     const payload = asObject(event.payload)
     const otherBox = this.noteHeard(event, payload)
+    // Counted before any check that skips a line this session already applied: the box's state
+    // after a reopen repeats them.
+    if (event.type === "messageQueued") this.noteReportedQueued(payload)
     if (payload && isSubagentFrame(event)) {
       this.handleSubagentFrame(event, payload)
       return

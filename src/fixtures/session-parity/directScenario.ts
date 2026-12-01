@@ -86,7 +86,13 @@ class BoxSocket {
   }
 
   send(data: string): void {
-    this.sent.push(JSON.parse(data) as Record<string, unknown>)
+    const frame = JSON.parse(data) as Record<string, unknown>
+    this.sent.push(frame)
+    // The log holds nothing past the history: the box closes the replay with its state at once.
+    // A version that does not know `stateSent` ignores it.
+    if (frame.type === "replay") {
+      this.deliver({ type: "stateSent", payload: {}, timestamp: 1_760_600_000_000 })
+    }
   }
 
   close(): void {

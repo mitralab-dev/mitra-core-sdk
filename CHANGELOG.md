@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+- Fixed: `session({ taskId })` on the box channel goes `idle` only after the box's `stateSent`
+  frame, with `queue` and `subagents` filled; a box that never sends it is waited for 2 s. On a
+  reopen, a queued message the box no longer reports leaves `queue` at `stateSent`, so a stale
+  queued item no longer stays on screen. `stateSent` is consumed by the session, never on `raw`.
 - Fixed: `history` keeps the subagent's rows again, as in 0.3.11 (from the Copilot and live,
   with `parentToolId`, in the box's order); the page counts only the chat's own rows. Every read of
   the session's history asks for `count=root` instead of `thread=root`: `limit` counts the chat's

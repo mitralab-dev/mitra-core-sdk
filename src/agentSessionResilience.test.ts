@@ -383,10 +383,31 @@ describe("Crew 5: a send after the channel dropped with the chat idle", () => {
 describe("Crew 5: a drop while a turn runs", () => {
   // The box keeps every frame in its log and replays, on an open that asks for it, the frames
   // after the cursor; an open that asks for nothing goes on from now, as a box does. With
-  // `replays` false the open is the Copilot's stream a declined box falls back to: no replay.
+  // `replays` false the open is the Copilot's stream a declined box falls back to: no replay, and
+  // no `stateSent` closing the box's state.
   function box(source: FakeEventSource, replays = true) {
     const log: AgentTaskEvent[] = []
     let connected = true
+    // Taken out of T3's queue with no line in the log, as the box's state after a reopen shows.
+    const unlogged = new Set<string>()
+    let afterState: (() => void) | undefined
+    const stillQueued = () => {
+      const queued = new Map<string, AgentTaskEvent>()
+      for (const frame of log) {
+        const payload = frame.payload as Record<string, unknown>
+        const lifecycle = payload.lifecycle as Record<string, unknown> | undefined
+        const id = payload.clientMessageId ?? lifecycle?.clientMessageId
+        if (typeof id !== "string") continue
+        const inQueue =
+          frame.type === "messageQueued" &&
+          typeof payload.position === "number" &&
+          payload.cancelled !== true
+        if (inQueue) queued.set(id, frame)
+        else if (["messageQueued", "stepStart", "steer"].includes(frame.type)) queued.delete(id)
+      }
+      for (const id of unlogged) queued.delete(id)
+      return [...queued.values()]
+    }
     const open = source.open.bind(source)
     vi.spyOn(source, "open").mockImplementation(async (...args) => {
       const connection = await open(...args)
@@ -397,9 +418,22 @@ describe("Crew 5: a drop while a turn runs", () => {
           if ((frame.sequence ?? 0) > cursor.sequence) args[1].onEvent(frame)
         }
       }
+      if (!replays) return connection
+      // After the replay the box sends its queue again, each line as it last said it.
+      for (const frame of stillQueued()) args[1].onEvent(frame)
+      args[1].onEvent({ type: "stateSent", payload: {}, timestamp: 1 })
+      afterState?.()
+      afterState = undefined
       return { ...connection, replays: cursor !== undefined }
     })
     return {
+      leaveQueueUnlogged(id: string): void {
+        unlogged.add(id)
+      },
+      // Frames the box sends past its state before the reopen resolves.
+      onNextState(write: () => void): void {
+        afterState = write
+      },
       write(type: string, payload: Record<string, unknown>): void {
         const frame = { type, payload, timestamp: 1, sequence: log.length + 1 }
         log.push(frame)
@@ -412,6 +446,12 @@ describe("Crew 5: a drop while a turn runs", () => {
     }
   }
   const turn = { lifecycle: { turnId: "turn-1" } }
+  const queuedLine = (id: string, position: number) => ({
+    position,
+    text: id,
+    clientMessageId: id,
+    lifecycle: { turnId: `turn-${id}`, clientMessageId: id },
+  })
   const closingRow = (text: string) =>
     row("a2", "AGENT", "TEXT", { content: text, usage: { inputTokens: 1, outputTokens: 1 } })
 
@@ -773,6 +813,96 @@ describe("Crew 5: a drop while a turn runs", () => {
 
     await vi.waitFor(() => expect(turnEnds).toEqual(["Running", "Next turn"]))
     expect(session.status).toBe("idle")
+  })
+
+  it("drops at the box's state, in the middle of the frames a reopen holds, what left the queue while deaf", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const deltas: string[] = []
+    session.on("delta", ({ delta }) => deltas.push(delta))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("messageQueued", queuedLine("q-1", 1))
+    live.write("messageQueued", queuedLine("q-2", 2))
+    expect(session.queue.map((item) => item.id)).toEqual(["q-1", "q-2"])
+    const changes: string[][] = []
+    session.on("queueChange", ({ queue }) => changes.push(queue.map((item) => item.id)))
+    live.drop(new Error("close 4409"))
+    live.leaveQueueUnlogged("q-1")
+    // Held with the replay until the reopen says it replays, after the box's state.
+    live.onNextState(() => live.write("textDelta", { text: "Back", ...turn }))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    await vi.waitFor(() => expect(deltas).toEqual(["Back"]))
+
+    expect(session.queue.map((item) => item.id)).toEqual(["q-2"])
+    expect(changes).toEqual([["q-2"]])
+    rows.push(row("u2", "USER"), closingRow("Back"))
+    live.write("stepFinish", { reason: "stop", ...turn })
+    await expect(result).resolves.toMatchObject({ content: "Back", reason: "stop" })
+  })
+
+  it("drops at the box's state what left the queue while the channel redialed the running turn", async () => {
+    const tasks = createTasks()
+    const source = new FakeEventSource()
+    box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const frame = (type: string, payload: Record<string, unknown>, sequence?: number) =>
+      source.emit({ type, payload, timestamp: 1, ...(sequence ? { sequence } : {}) })
+
+    session.send("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    frame("stepStart", turn, 1)
+    frame("messageQueued", queuedLine("q-1", 1), 2)
+    frame("messageQueued", queuedLine("q-2", 2), 3)
+    const changes: string[][] = []
+    session.on("queueChange", ({ queue }) => changes.push(queue.map((item) => item.id)))
+    // The channel's own redial, on the same connection for the session: q-1 ran meanwhile.
+    frame("channelReconnecting", { attempt: 1, maxAttempts: 5, reason: "closed" })
+    frame("hello", { threadId: "thread-1", lastSequence: 5 })
+    frame("messageQueued", queuedLine("q-2", 1), 3)
+    expect(changes).toEqual([])
+    frame("stateSent", {})
+    frame("channelConnected", { attempt: 1 })
+
+    expect(session.queue.map((item) => item.id)).toEqual(["q-2"])
+    expect(changes).toEqual([["q-2"]])
+    expect(session.status).toBe("streaming")
+  })
+
+  it("goes through the turn a replay opens and closes while it opens, then idle, with the box's queue", async () => {
+    const rows = [
+      row("u1", "USER", "TEXT", { sequence: 1 }),
+      row("a1", "AGENT", "TEXT", { sequence: 2 }),
+    ]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    // Logged before this session opens: the history holds up to sequence 2.
+    live.write("backgroundTasks", { tasks: [] })
+    live.write("backgroundTasks", { tasks: [] })
+    live.write("stepStart", turn)
+    live.write("messageQueued", queuedLine("q-1", 1))
+    live.write("textDelta", { text: "Done", ...turn })
+    live.write("stepFinish", { reason: "stop", ...turn })
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    const statuses: string[] = []
+    session.on("statusChange", ({ status }) =>
+      statuses.push(`${status}:${session.queue.map((item) => item.id).join(",")}`),
+    )
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    // The replay ends the turn, and with it the open's idle, before the box's state is sent.
+    expect(statuses).toEqual(["streaming:", "idle:q-1"])
+    expect(session.queue.map((item) => item.id)).toEqual(["q-1"])
+    expect(source.cursors).toEqual([{ sequence: 2 }])
   })
 })
 
