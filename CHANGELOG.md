@@ -7,8 +7,8 @@ All notable changes to this project are documented in this file.
 - Behavior change: a running turn's live channel is reopened on every drop, no longer once per
   turn. The first reconnect is immediate and drops in a row wait 1, 2, 4 s and so on, up to 30 s.
   Every reopen with a turn running asks the box for the replay from the newest `sequence` heard,
-  so the deltas of the drop arrive live with nothing repeated, and the history is read once
-  instead of every second. A box that is not the turn's one ends that turn as `interrupted`.
+  so the deltas of the drop arrive live with nothing repeated, the turn ends with what was heard
+  live, and the history is read once, only for `history`, instead of every second. A box that is not the turn's one ends that turn as `interrupted`.
   The turn fails with `error` only when the channel cannot be opened, or when, with no replay,
   the history cannot be read for 30 s. The error "Agent live channel disconnected after one
   recovery." is gone. A channel that drops with no turn running

@@ -1068,8 +1068,11 @@ class CoreAgentTaskSession implements AgentTaskSession {
   private dispatching = false
   // Resolves true once the box admitted the prompt in flight; false when it never became a turn.
   private dispatch: Promise<boolean> | null = null
-  // The running turn lost its channel at least once: its end is then read from the history.
+  // The running turn lost its channel at least once.
   private recoveryUsed = false
+  // A drop of the running turn reopened with no replay: what it missed is only in the history,
+  // so the turn's end is read from there and not taken from what was heard live.
+  private heardWithGaps = false
   // Drops in a row of the running turn's channel, which set how long the next reconnect waits.
   private reconnects = 0
   // Why the running turn's channel dropped last, told with the error when the turn gives up.
@@ -1750,6 +1753,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     }
     this._content = ""
     this.recoveryUsed = false
+    this.heardWithGaps = false
     this.reconnects = 0
     this.lastDrop = undefined
     this.recoveredTerminalReason = undefined
@@ -1963,6 +1967,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     if (this._status !== "streaming" && this._status !== "cancelled") {
       this._content = ""
       this.recoveryUsed = false
+      this.heardWithGaps = false
       this.reconnects = 0
       this.lastDrop = undefined
       this.recoveredTerminalReason = undefined
@@ -2159,6 +2164,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     // Reopened without it, the channel went on from now: deltas went missing until the turn's
     // end and a stop's terminal was lost (dev, 2026-11-30).
     const replayFrom = attempt > 0 ? this.heardCursor : undefined
+    if (attempt > 0 && replayFrom === undefined) this.heardWithGaps = true
     // Only a channel that cannot be opened gives the turn up, and only from the recovery in
     // charge: a newer one may be reopening it already.
     try {
@@ -2169,6 +2175,13 @@ class CoreAgentTaskSession implements AgentTaskSession {
       return
     }
     if (generation === this.recoveryGeneration) this.historyBehind = false
+    if (replayFrom !== undefined) {
+      // The replay brings what the drop missed and the turn's end live: the history is read once,
+      // for `history`, and ends nothing. Read every second until the end (dev: 49 reads, each a
+      // `historyLoaded`), it also took a late row of the turn before as this turn's answer.
+      await this.rereadRunningTurn().catch(() => undefined)
+      return
+    }
     let failedReads = 0
     while (
       generation === this.recoveryGeneration &&
@@ -2193,10 +2206,6 @@ class CoreAgentTaskSession implements AgentTaskSession {
           return
         }
       }
-      // With the replay the turn's end comes live: the history is read once, for what ended
-      // during the drop, and not every second until the end (dev: 49 reads, each a
-      // `historyLoaded`). Without it, the history is all that can end the turn.
-      if (replayFrom !== undefined && failedReads === 0) return
       // Polled even with no one waiting (a `send`, or a `sendAndWait` past its `timeoutMs`): the
       // turn is the session's, and only its end lets the next message have a turn of its own.
       await sleep(RECONCILE_DELAY_MS, abort.signal)
@@ -2212,19 +2221,25 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this.turnBaselineIds = new Set(page.content.map((message) => message.id))
   }
 
-  private async reconcilePersistedTurn(reason: string): Promise<boolean> {
-    if (!this._taskId) return false
+  private async rereadRunningTurn(): Promise<AgentMessage[] | undefined> {
+    if (!this._taskId) return undefined
     const page = await this.dependencies.tasks.listMessages(this._taskId, {
       size: 100,
       ...ROOT_HISTORY,
     })
     await this.rereadHistory(page)
     this.emit("historyLoaded", { history: this.history })
+    return page.content
+  }
+
+  private async reconcilePersistedTurn(reason: string): Promise<boolean> {
+    const content = await this.rereadRunningTurn()
+    if (!content) return false
     // The Copilot writes a turn's rows while it runs (dev, 2026-10-19), and an earlier turn's
     // answer can land after the baseline was taken: a new row is not this turn's end. Only the
     // row that closes a turn, with its usage, answers it, and not one closing the turn of a prompt
     // the baseline already had. With the live terminal already heard, the turn is known to be over.
-    const rows = page.content.filter(isChatRow)
+    const rows = content.filter(isChatRow)
     const recovered = rows.find(
       (message) =>
         !this.turnBaselineIds.has(message.id) &&
@@ -2531,7 +2546,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
         }
         if (reason === "stop" || reason === "endTurn") {
           this.rememberFinishedTurn(lifecycle)
-          if (this.recoveryUsed) {
+          if (this.heardWithGaps) {
             this.recoveredTerminalReason = reason
             this.recoveredTerminalUsage = usage
             this.recoveredTerminalCompactions = compactions

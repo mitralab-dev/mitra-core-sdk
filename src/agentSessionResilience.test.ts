@@ -602,6 +602,29 @@ describe("Crew 5: a drop while a turn runs", () => {
     await expect(result).resolves.toMatchObject({ content: "Running", reason: "interrupted" })
     expect(session.queue.map((item) => item.id)).toEqual(["queued-1"])
   })
+
+  it("ends a turn followed through the replay with what was heard, past a late row of the turn before", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hello ", ...turn })
+    live.drop(new Error("close 4409"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    // The closing row of the turn before lands only now, and this turn's row not yet (dev,
+    // 2026-12-01: the turn ended with the text of the one before).
+    rows.push(row("late", "AGENT", "TEXT", { usage: { inputTokens: 1, outputTokens: 1 } }))
+    live.write("textDelta", { text: "world", ...turn })
+    live.write("stepFinish", { reason: "stop", ...turn })
+
+    await expect(result).resolves.toMatchObject({ content: "Hello world", reason: "stop" })
+  })
 })
 
 describe("Crew 3: a send while the network is down", () => {
