@@ -860,6 +860,7 @@ describe("agent and workflow modules", () => {
       include: "plan",
       before: "message-1",
       thread: "root",
+      count: "root",
       parentToolId: "tool-1",
     })
     // Without `kinds` the Copilot answers the rows 0.2.13 read; `all` asks for every row, and
@@ -878,6 +879,7 @@ describe("agent and workflow modules", () => {
       include: "plan",
       before: "message-1",
       thread: "root",
+      count: "root",
       parentToolId: "tool-1",
     })
     expect(taskTransport.requests[3]?.options.body).toEqual({

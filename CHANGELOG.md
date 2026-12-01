@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+- Fixed: `history` keeps the subagent's rows again, as in 0.3.11 (from the Copilot and live,
+  with `parentToolId`, in the box's order); the page counts only the chat's own rows. Every read of
+  the session's history asks for `count=root` instead of `thread=root`: `limit` counts the chat's
+  rows and the subagents' rows of the same stretch come with them, so a long subagent still does
+  not push the chat out of the newest page. A Copilot without `count` counts every row, as in
+  0.3.11. `loadSubagent` and the `thread` and `parentToolId` options of `listMessages` stay.
+- Added the `count: "root"` option to `agentTasks.listMessages`.
 - Behavior change: a running turn's live channel is reopened on every drop, no longer once per
   turn. The first reconnect is immediate and drops in a row wait 1, 2, 4 s and so on, up to 30 s.
   Every reopen with a turn running asks the box for the replay from the newest `sequence` heard,

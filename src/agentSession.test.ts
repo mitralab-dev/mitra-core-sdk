@@ -904,10 +904,11 @@ describe("Agent task session", () => {
       content: "complete persisted answer",
       reason: "endTurn",
     })
-    // The history the recovery loaded keeps every piece of the chat, not only the answer's rows;
-    // the subagent's are `loadSubagent`'s.
+    // The history the recovery loaded keeps every piece, not only the answer's rows.
     expect(session.history.map((item) => item.kind)).toEqual([
       "agent",
+      "agent",
+      "tool",
       "agent",
       "reasoning",
       "approval",
@@ -1493,7 +1494,7 @@ describe("Agent task session", () => {
       sort: "createdAt,desc",
       kinds: "all",
       include: "plan",
-      thread: "root",
+      count: "root",
     })
 
     const combined = withAgentTaskSessions(tasks, manager)
@@ -1521,7 +1522,7 @@ describe("Agent task session", () => {
       sort: "createdAt,desc",
       kinds: "all",
       include: "plan",
-      thread: "root",
+      count: "root",
     })
     expect(session.history).toHaveLength(100)
     expect(session.history[0]).toMatchObject({ text: "message-51" })
@@ -1576,7 +1577,7 @@ describe("Agent older history", () => {
       sort: "createdAt,desc",
       kinds: "all",
       include: "plan",
-      thread: "root",
+      count: "root",
     })
     expect(tasks.listMessages).toHaveBeenNthCalledWith(4, "task-1", {
       before: "m3",
@@ -1584,7 +1585,7 @@ describe("Agent older history", () => {
       sort: "createdAt,desc",
       kinds: "all",
       include: "plan",
-      thread: "root",
+      count: "root",
     })
     expect(first.map((item) => item.id)).toEqual(["m3", "m4"])
     expect(second.map((item) => item.id)).toEqual(["m1", "m2"])
@@ -1986,7 +1987,7 @@ describe("Agent older history", () => {
         sort: "createdAt,desc",
         kinds: "all",
         include: "plan",
-        thread: "root",
+        count: "root",
       })
       const ids = session.history.map((item) => item.id)
       expect(ids).toEqual(["r1", "r2", "r3", "r4", "a5", "a6", "a7"])
@@ -2844,7 +2845,7 @@ describe("Agent history item identity", () => {
       sort: "createdAt,desc",
       kinds: "all",
       include: "plan",
-      thread: "root",
+      count: "root",
     })
     expect(session.history).toEqual([
       { id: "old", kind: "user", text: "Before", at: "2026-01-01T00:00:03Z" },
@@ -2889,6 +2890,35 @@ describe("Agent history item identity", () => {
         subagent: { toolId: "tool-9", subagentId: "sub-1", status: "completed" },
       },
       {
+        id: "sr",
+        kind: "reasoning",
+        text: "Where to look",
+        at: "2026-01-01T00:00:02Z",
+        sequence: 5,
+        boxLog: 2,
+        itemId: "sr-1",
+        parentToolId: "tool-9",
+      },
+      {
+        id: "st",
+        kind: "agent",
+        text: "Found it",
+        at: "2026-01-01T00:00:02Z",
+        sequence: 6,
+        boxLog: 2,
+        itemId: "s-1",
+        parentToolId: "tool-9",
+      },
+      {
+        id: "tc",
+        kind: "tool",
+        tool: { tool: "Read", toolId: "t-1", parentToolId: "tool-9", phase: "call" },
+        at: "2026-01-01T00:00:02Z",
+        sequence: 7,
+        boxLog: 2,
+        itemId: "t-1",
+      },
+      {
         id: "r",
         kind: "reasoning",
         text: "Thought first",
@@ -2909,7 +2939,7 @@ describe("Agent history item identity", () => {
         reason: "stop",
       },
     ])
-    // The subagent's rows are its own items, read apart from the chat's history.
+    // The subagent's rows are also read alone, for its card.
     await expect(session.loadSubagent("tool-9")).resolves.toMatchObject({
       items: [
         {

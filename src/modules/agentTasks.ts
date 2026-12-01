@@ -160,6 +160,7 @@ export function createAgentTasksModule(
             include: options.include,
             before: options.before,
             thread: options.thread,
+            count: options.count,
             parentToolId: options.parentToolId,
           },
         }),

@@ -910,38 +910,69 @@ describe("Crew 3b: a message held before the session", () => {
   })
 })
 
-describe("Crew 4: the chat's history without the subagent's rows", () => {
-  // The Copilot with mitra-copilot's `thread=root` and `parentToolId`: each counts and pages only
-  // the rows of its thread. `copilotMessages` is the Copilot before it, which ignores both.
+describe("Crew 4: the chat's history with the subagent's rows, counting only the chat's", () => {
+  // The Copilot with mitra-copilot's `count=root`, `thread=root` and `parentToolId`. With
+  // `count=root`, `size` counts only the chat's rows, and the page is every row from the oldest of
+  // them to the newest. `copilotMessages` is the Copilot before it, which counts every row.
   function threadMessages(rows: AgentMessage[]) {
     return vi.fn(async (id: string, options: AgentMessageListOptions = {}) => {
-      const thread =
-        options.parentToolId !== undefined
-          ? rows.filter((r) => r.parentToolId === options.parentToolId)
-          : options.thread === "root"
-            ? rows.filter((r) => r.parentToolId === undefined)
-            : rows
-      return copilotMessages(thread)(id, options)
+      if (options.parentToolId !== undefined) {
+        return copilotMessages(rows.filter((r) => r.parentToolId === options.parentToolId))(
+          id,
+          options,
+        )
+      }
+      if (options.thread === "root") {
+        return copilotMessages(rows.filter((r) => r.parentToolId === undefined))(id, options)
+      }
+      if (options.count !== "root") return copilotMessages(rows)(id, options)
+      const size = options.size ?? 50
+      const end =
+        options.before === undefined ? rows.length : rows.findIndex((r) => r.id === options.before)
+      const matching = rows.slice(0, end).reverse()
+      const root = matching.filter((r) => r.parentToolId === undefined)
+      const boundary = root.length > size ? matching.indexOf(root[size - 1]!) : matching.length - 1
+      return {
+        content: matching.slice(0, boundary + 1),
+        page: {
+          size,
+          totalElements: root.length,
+          totalPages: Math.ceil(root.length / size),
+          number: 0,
+        },
+      } satisfies Page<AgentMessage>
     })
   }
-  const child = (id: string) => row(id, "AGENT", "SUBAGENT_TEXT", { parentToolId: "tool-1" })
-  const spawn = row("spawn", "AGENT", "TOOL_USE", {
-    content: JSON.stringify({ name: "Task", toolId: "tool-1", input: {} }),
-  })
-  // A turn with a subagent of 50 rows: the newest page of 50 has 47 of them and 3 of the chat.
+  const child = (id: string, toolId = "tool-1") =>
+    row(id, "AGENT", "SUBAGENT_TEXT", { parentToolId: toolId })
+  const spawnOf = (id: string, toolId: string) =>
+    row(id, "AGENT", "TOOL_USE", { content: JSON.stringify({ name: "Task", toolId, input: {} }) })
+  const resultOf = (id: string, toolId: string) =>
+    row(id, "AGENT", "TOOL_USE", {
+      content: JSON.stringify({ name: "Task", toolId, content: "done" }),
+    })
+  const agentRows = (name: string, count: number) =>
+    Array.from({ length: count }, (_, index) => row(`${name}-${index}`, "AGENT"))
+  // The turn of the Crew: a subagent of 50 rows, so the newest 50 rows are 47 of it and 3 of the
+  // chat. With the turn before, the newest 50 rows of the chat start at that turn's message.
   const children = Array.from({ length: 50 }, (_, index) => child(`c${index}`))
-  const rows = [
+  const turn = [
     row("q", "USER"),
-    spawn,
+    spawnOf("spawn", "tool-1"),
     ...children,
-    row("result", "AGENT", "TOOL_USE", {
-      content: JSON.stringify({ name: "Task", toolId: "tool-1", content: "done" }),
-    }),
+    resultOf("result", "tool-1"),
     row("summary", "AGENT"),
     row("end", "AGENT", "TEXT", { usage: { inputTokens: 1, outputTokens: 1 } }),
   ]
+  const rows = [
+    row("t0-q", "USER"),
+    row("t0-0", "AGENT"),
+    row("t1-q", "USER"),
+    ...agentRows("t1", 44),
+    ...turn,
+  ]
   const ids = (items: readonly { id: string }[]) => items.map((item) => item.id)
-  const chat = ["q", "spawn", "result", "summary", "end"]
+  const newestChat = ids(rows.slice(2))
 
   async function open(listMessages: AgentTasksModule["listMessages"]) {
     const tasks = createTasks({ listMessages })
@@ -951,39 +982,82 @@ describe("Crew 4: the chat's history without the subagent's rows", () => {
     return { session, source, tasks }
   }
 
-  it("opens a chat whose newest page is 47 subagent rows of 50 with the person's message", async () => {
+  it("opens with 50 rows of the chat and the subagent's rows among them, when 47 of the newest 50 rows are the subagent's", async () => {
     const { session, tasks } = await open(threadMessages(rows))
 
-    expect(tasks.listMessages).toHaveBeenCalledWith(
-      "task-1",
-      expect.objectContaining({ thread: "root", kinds: "all" }),
-    )
-    expect(ids(session.history)).toEqual(chat)
-    expect(session.history[0]).toMatchObject({ kind: "user" })
-    expect(session.hasOlder).toBe(false)
+    expect(tasks.listMessages).toHaveBeenCalledTimes(1)
+    expect(tasks.listMessages).toHaveBeenCalledWith("task-1", {
+      sort: "createdAt,desc",
+      kinds: "all",
+      include: "plan",
+      count: "root",
+    })
+    expect(ids(session.history)).toEqual(newestChat)
+    expect(
+      session.history.filter((item) => item.kind === "tool" || item.parentToolId === undefined),
+    ).toHaveLength(50)
+    expect(session.history.find((item) => item.id === "c0")).toMatchObject({
+      kind: "agent",
+      parentToolId: "tool-1",
+    })
+    expect(session.hasOlder).toBe(true)
   })
 
-  it("gives the same history with a Copilot that ignores thread=root", async () => {
+  it("reopens the task with the same history", async () => {
+    const listMessages = threadMessages(rows)
+    const { session } = await open(listMessages)
+    const first = session.history
+    session.close()
+
+    const { session: reopened } = await open(listMessages)
+
+    expect(reopened).not.toBe(session)
+    expect(reopened.history).toEqual(first)
+    expect(ids(reopened.history)).toEqual(newestChat)
+  })
+
+  it("reads an older page of 50 rows of the chat with the subagent's 47 rows among them", async () => {
+    const older = [
+      row("tA-q", "USER"),
+      spawnOf("tA-spawn", "tool-0"),
+      ...Array.from({ length: 47 }, (_, index) => child(`d${index}`, "tool-0")),
+      resultOf("tA-result", "tool-0"),
+      ...agentRows("tA", 47),
+    ]
+    const thread = [row("tZ-q", "USER"), ...older, row("tB-q", "USER"), ...agentRows("tB", 49)]
+    const { session } = await open(threadMessages(thread))
+    expect(ids(session.history)[0]).toBe("tB-q")
+
+    const added = await session.loadOlder({ limit: 50 })
+
+    expect(ids(added)).toEqual(ids(older))
+    expect(older.filter((item) => item.parentToolId === undefined)).toHaveLength(50)
+    expect(added.find((item) => item.id === "d0")).toMatchObject({ parentToolId: "tool-0" })
+    expect(session.hasOlder).toBe(true)
+  })
+
+  it("counts every row with a Copilot that ignores count=root, as 0.3.11 did", async () => {
     const { session } = await open(copilotMessages(rows))
 
-    expect(ids(session.history)).toEqual(chat)
-    expect(session.hasOlder).toBe(false)
+    // The newest 50 rows, read back to the person's message of their turn.
+    expect(ids(session.history)).toEqual(ids(turn))
+    expect(session.hasOlder).toBe(true)
   })
 
   it("opens at the start of a turn longer than the page, with no subagent", async () => {
-    const turn = (name: string, pieces: number) => [
+    const longTurn = (name: string, pieces: number) => [
       row(`${name}-q`, "USER"),
-      ...Array.from({ length: pieces }, (_, index) => row(`${name}-${index}`, "AGENT")),
+      ...agentRows(name, pieces),
     ]
-    const { session } = await open(copilotMessages([...turn("t1", 3), ...turn("t2", 60)]))
+    const { session } = await open(threadMessages([...longTurn("t1", 3), ...longTurn("t2", 60)]))
 
     expect(ids(session.history)[0]).toBe("t2-q")
     expect(session.history).toHaveLength(61)
     expect(session.hasOlder).toBe(true)
   })
 
-  it("keeps the subagent's live pieces out of history, and still emits them", async () => {
-    const { session, source, tasks } = await open(copilotMessages(rows))
+  it("puts the subagent's live pieces in history under its tool call, and still emits them", async () => {
+    const { session, source } = await open(threadMessages(rows))
     const subagentDelta = vi.fn()
     const subagentTool = vi.fn()
     session.on("subagentDelta", subagentDelta)
@@ -998,13 +1072,13 @@ describe("Crew 4: the chat's history without the subagent's rows", () => {
 
     expect(subagentDelta).toHaveBeenCalledTimes(2)
     expect(subagentTool).toHaveBeenCalledWith(expect.objectContaining({ toolId: "ct-1" }))
-    expect(ids(session.history)).toEqual(chat)
-
-    // A reload with the subagent's rows on the page reads no page back to place them.
-    const reads = tasks.listMessages.mock.calls.length
-    await session.loadHistory()
-    expect(tasks.listMessages.mock.calls.length - reads).toBe(1)
-    expect(ids(session.history)).toEqual(chat)
+    expect(ids(session.history).slice(0, newestChat.length)).toEqual(newestChat)
+    expect(session.history.slice(newestChat.length)).toMatchObject([
+      { kind: "agent", text: "more", itemId: "c-live", parentToolId: "tool-1" },
+      { kind: "reasoning", text: "hmm", itemId: "r-live", parentToolId: "tool-1" },
+      { kind: "tool", tool: { toolId: "ct-1", parentToolId: "tool-1" } },
+      { kind: "approval", itemId: "ap-1", parentToolId: "tool-1" },
+    ])
   })
 
   it("reads a subagent's pieces in order, page by page", async () => {
@@ -1030,39 +1104,33 @@ describe("Crew 4: the chat's history without the subagent's rows", () => {
     expect(oldest.hasOlder).toBe(false)
   })
 
-  it("goes on past older pages that held only subagent rows, from a Copilot that ignores thread=root", async () => {
-    // Gandalf on #162: the next page was read before the oldest row kept, so a read whose rows
-    // were all a subagent's left the cursor in place and every loadOlder read the same rows.
-    const olderChild = (id: string) => row(id, "AGENT", "SUBAGENT_TEXT", { parentToolId: "tool-0" })
-    const olderSpawn = row("t1-spawn", "AGENT", "TOOL_USE", {
-      content: JSON.stringify({ name: "Task", toolId: "tool-0", input: {} }),
-    })
-    const newest = [
-      row("q2", "USER"),
-      ...Array.from({ length: 49 }, (_, index) => row(`a${index}`, "AGENT")),
-    ]
+  it("goes on from the oldest row read, past older pages that held only subagent rows", async () => {
+    // Gandalf on #162: every loadOlder reads before the oldest row it brought, or a page of only a
+    // subagent's rows reads the same rows again.
+    const olderChildren = Array.from({ length: 30 }, (_, index) => child(`d${index}`, "tool-0"))
     const thread = [
       row("t1-q", "USER"),
-      olderSpawn,
-      ...Array.from({ length: 30 }, (_, index) => olderChild(`d${index}`)),
-      ...newest,
+      spawnOf("t1-spawn", "tool-0"),
+      ...olderChildren,
+      row("q2", "USER"),
+      ...agentRows("a", 49),
     ]
     const { session } = await open(copilotMessages(thread))
     expect(ids(session.history)[0]).toBe("q2")
 
     // Before q2: 2 rows, then 10 reads of 2 back, all of the older subagent.
     const first = await session.loadOlder({ limit: 2 })
-    expect(first).toEqual([])
+    expect(ids(first)).toEqual(ids(olderChildren.slice(8)))
     expect(session.hasOlder).toBe(true)
 
     const second = await session.loadOlder({ limit: 2 })
-    expect(ids(second)).toEqual(["t1-q", "t1-spawn"])
-    expect(ids(session.history).slice(0, 3)).toEqual(["t1-q", "t1-spawn", "q2"])
+    expect(ids(second)).toEqual(["t1-q", "t1-spawn", ...ids(olderChildren.slice(0, 8))])
+    expect(ids(session.history)).toEqual(ids(thread))
     expect(session.hasOlder).toBe(false)
   })
 
   it("keeps only the subagent's pieces from a Copilot that ignores parentToolId", async () => {
-    const { session } = await open(copilotMessages(rows))
+    const { session } = await open(copilotMessages(turn))
 
     const newest = await session.loadSubagent("tool-1", { limit: 20 })
 
