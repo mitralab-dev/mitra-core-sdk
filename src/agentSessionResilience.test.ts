@@ -932,11 +932,13 @@ describe("Crew 4: the chat's history with the subagent's rows, counting only the
       const matching = rows.slice(0, end).reverse()
       const root = matching.filter((r) => r.parentToolId === undefined)
       const boundary = root.length > size ? matching.indexOf(root[size - 1]!) : matching.length - 1
+      const content = matching.slice(0, boundary + 1)
       return {
-        content: matching.slice(0, boundary + 1),
+        content,
         page: {
           size,
-          totalElements: root.length,
+          // The page's rows and the chat's before them: never fewer than the rows on the page.
+          totalElements: root.length - Math.min(size, root.length) + content.length,
           totalPages: Math.ceil(root.length / size),
           number: 0,
         },
