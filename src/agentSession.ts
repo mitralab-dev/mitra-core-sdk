@@ -1095,6 +1095,9 @@ class CoreAgentTaskSession implements AgentTaskSession {
   // stream a dropped session falls back to replays the turn from what the history has, so it
   // repeats frames the box socket already delivered.
   private readonly turnIds = new Set<string>()
+  // The turn the box announced last with `stepStart`, the one this session follows. `turnIds`
+  // also holds the ids of queued messages' frames, so its newest is not always this turn.
+  private runningTurnId: string | undefined
   private turnSequenceHigh = -1
   private cancelTimer: ReturnType<typeof setTimeout> | null = null
   // Messages leave in the order they were sent: each one is handed over only after the one
@@ -1246,21 +1249,31 @@ class CoreAgentTaskSession implements AgentTaskSession {
       if (this._status !== "streaming") return
       this.setStatus("cancelled")
       this.emit("cancelled", {})
-      if (this.cancelTimer) clearTimeout(this.cancelTimer)
-      this.cancelTimer = setTimeout(() => {
-        this.cancelTimer = null
-        if (this._status === "cancelled") {
-          const error = new AgentTaskTurnError(
-            "Agent turn cancellation was not acknowledged before the safety timeout.",
-          )
-          this.emit("error", { error: error.message, compactions: [] })
-          this.failTurn(error)
-        }
-      }, CANCEL_SAFETY_MS)
+      this.armCancelTimer()
     } catch (error) {
       this.emitError("Failed to cancel Agent task", error)
       throw error
     }
+  }
+
+  private armCancelTimer(): void {
+    if (this.cancelTimer) clearTimeout(this.cancelTimer)
+    this.cancelTimer = setTimeout(() => {
+      this.cancelTimer = null
+      if (this._status !== "cancelled") return
+      // With the channel down and its reconnect pending, the box cannot acknowledge the stop: the
+      // wait starts over, or the reconnect, which can wait up to 30 s, would bring the
+      // `interrupted` terminal in its replay to a turn already failed.
+      if (!this.connection && this.recoveryPromise) {
+        this.armCancelTimer()
+        return
+      }
+      const error = new AgentTaskTurnError(
+        "Agent turn cancellation was not acknowledged before the safety timeout.",
+      )
+      this.emit("error", { error: error.message, compactions: [] })
+      this.failTurn(error)
+    }, CANCEL_SAFETY_MS)
   }
 
   respondApproval(approved: boolean): void {
@@ -2082,7 +2095,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
   private endTurnOfGoneBox(): void {
     if (!this.recoveryUsed) return
     if (this._status !== "streaming" && this._status !== "cancelled") return
-    this.handleEvent(lostTurnFrame([...this.turnIds].at(-1)))
+    this.handleEvent(lostTurnFrame(this.runningTurnId))
   }
 
   private handleDisconnect(error?: unknown): void {
@@ -2410,6 +2423,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       case "stepStart":
         if (!this.isFinishedTurnFrame(lifecycle)) {
           this.liveQuestion(event, payload?.text, lifecycle?.clientMessageId)
+          if (typeof lifecycle?.turnId === "string") this.runningTurnId = lifecycle.turnId
         }
         // The box announcing a turn is what starts one, with its content clean: whether a message
         // steered or got a turn of its own is the box's call, never this session's timing. A
@@ -3259,6 +3273,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       this.openingAwaitsStart = false
       this.endedPollsWithoutRow = 0
       this.turnIds.clear()
+      this.runningTurnId = undefined
       this.turnSequenceHigh = -1
     }
     this._status = status

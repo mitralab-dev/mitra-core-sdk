@@ -543,6 +543,65 @@ describe("Crew 5: a drop while a turn runs", () => {
     await expect(result).resolves.toMatchObject({ content: "Running", reason: "interrupted" })
     expect(session.status).toBe("idle")
   })
+
+  it("keeps a stop waiting while the channel is down past the safety timeout, and ends it with the replayed terminal", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    vi.useFakeTimers()
+    const errors = vi.fn()
+    session.on("error", errors)
+
+    const result = session.sendAndWait("long task")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Running", ...turn })
+    // The network stays down longer than the stop's 10 s safety timeout.
+    source.goOffline()
+    live.drop(new Error("network"))
+    await session.cancel()
+    rows.push(row("u2", "USER"))
+    live.write("stepFinish", {
+      reason: "interrupted",
+      lifecycle: { turnId: "turn-1", terminal: true, interruptTerminal: true },
+    })
+    await vi.advanceTimersByTimeAsync(25_000)
+    expect(session.status).toBe("cancelled")
+
+    source.goOnline()
+    await expect(result).resolves.toMatchObject({ content: "Running", reason: "interrupted" })
+    expect(errors).not.toHaveBeenCalled()
+  })
+
+  it("ends the running turn, not a queued message's, when the box is gone", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    const result = session.sendAndWait("long task")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Running", ...turn })
+    // Another client queued a message: its frame names the turn it will get.
+    live.write("messageQueued", {
+      text: "next",
+      position: 1,
+      lifecycle: { turnId: "turn-2", clientMessageId: "queued-1" },
+    })
+    expect(session.queue.map((item) => item.id)).toEqual(["queued-1"])
+    live.drop(new Error("close 4409"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    source.emit({ type: "hello", payload: { threadId: "thread-2", lastSequence: 0 }, timestamp: 1 })
+
+    await expect(result).resolves.toMatchObject({ content: "Running", reason: "interrupted" })
+    expect(session.queue.map((item) => item.id)).toEqual(["queued-1"])
+  })
 })
 
 describe("Crew 3: a send while the network is down", () => {
