@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import type { AgentWebSocketConstructor } from "./agentChannel"
 import { createAgentTaskSessionManager, toAgentTimelineItem } from "./agentSession"
 import type { AgentTasksModule } from "./modules/agentTasks"
+import type { AgentTaskEventSource } from "./agentSession"
 import type { AgentTask, Page } from "./types"
 
 // Frames the new box (agent-box-sidecar in mitra-sandbox) logs for a closed turn, copied from its
@@ -1163,7 +1164,10 @@ describe("Agent box queue", () => {
 // The box ends what it sends a connection (hello, replay, queue and subagents) with `stateSent`,
 // a frame of its own to this client, out of its log (mitra-sandbox).
 describe("Agent box state on open", () => {
-  function openExisting(channel: AgentTasksModule["channel"] = undefined) {
+  function openExisting(
+    channel: AgentTasksModule["channel"] = undefined,
+    eventSource: AgentTaskEventSource = { open: async () => ({ close: () => undefined }) },
+  ) {
     const tasks = {
       list: vi.fn(async () => EMPTY),
       get: vi.fn(async () => TASK),
@@ -1181,7 +1185,7 @@ describe("Agent box state on open", () => {
     }
     const manager = createAgentTaskSessionManager({
       tasks,
-      eventSource: { open: async () => ({ close: () => undefined }) },
+      eventSource,
       directChannel: {
         apiUrl: "https://api.mitralab.ai",
         WebSocket: BoxSocket as unknown as AgentWebSocketConstructor,
@@ -1251,6 +1255,127 @@ describe("Agent box state on open", () => {
     frame(socket, "stateSent", {})
     await vi.waitFor(() => expect(socket.sent).toHaveLength(1))
     session.close()
+  })
+
+  // The box sends a running turn's `stepStart` before the queue (Crew, dev: 2 of 3 opens showed
+  // `streaming` with an empty queue).
+  function runningTurnState(socket: BoxSocket) {
+    frame(socket, "hello", { threadId: "thread-1", lastSequence: 3 })
+    frame(socket, "stepStart", { lifecycle: { turnId: "turn-1", clientMessageId: "other" } }, 1)
+    queued(socket, "q-1", 1, 2)
+    queued(socket, "q-2", 2, 3)
+  }
+
+  function seen(session: ReturnType<typeof openExisting>["session"]) {
+    const events: string[] = []
+    const queue = () => session.queue.map((item) => item.id).join(",")
+    session.on("statusChange", ({ status }) => events.push(`${status}:${queue()}`))
+    session.on("turnStart", () => events.push(`turnStart:${queue()}`))
+    return events
+  }
+
+  it("goes streaming with a running turn only with the queue the box sent after its stepStart", async () => {
+    const { session } = openExisting()
+    const events = seen(session)
+    const socket = await openedSocket()
+    runningTurnState(socket)
+    await Promise.resolve()
+    expect(events).toEqual([])
+
+    frame(socket, "stateSent", {})
+    await vi.waitFor(() => expect(events).toHaveLength(2))
+    expect(events).toEqual(["streaming:q-1,q-2", "turnStart:q-1,q-2"])
+    expect(session.status).toBe("streaming")
+    session.close()
+  })
+
+  it("goes streaming with the queue after the short wait when the box never says its state is sent", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const { session } = openExisting()
+    const events = seen(session)
+    for (let i = 0; i < 10 && BoxSocket.instances[0]?.readyState !== 1; i += 1) {
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    runningTurnState(BoxSocket.instances[0]!)
+    await vi.advanceTimersByTimeAsync(1_999)
+    expect(events).toEqual([])
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(events).toEqual(["streaming:q-1,q-2", "turnStart:q-1,q-2"])
+    session.close()
+  })
+
+  it("emits nothing of a running turn held for the box's state once the session closes", async () => {
+    const { session, statuses } = openExisting()
+    const events = seen(session)
+    const socket = await openedSocket()
+    runningTurnState(socket)
+    session.close()
+    frame(socket, "stateSent", {})
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    // The close's own status goes out; the held `streaming` and `turnStart` never do.
+    expect(events).toEqual(["closed:q-1,q-2"])
+    expect(statuses).toEqual(["closed"])
+  })
+
+  it("tells a message sent during an open whose channel never answers that it is delayed", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const { session } = openExisting(vi.fn(() => new Promise<never>(() => undefined)))
+    const deliveries: string[] = []
+    session.on("delivery", ({ state }) => deliveries.push(state))
+    await vi.advanceTimersByTimeAsync(0)
+    session.send("Hello")
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    expect(session.status).toBe("opening")
+    expect(deliveries).toEqual(["delayed"])
+    session.close()
+  })
+
+  it("tells a declined channel while the stream it falls back to is still opening", async () => {
+    const { session, raw } = openExisting(
+      vi.fn(async () => null),
+      { open: () => new Promise<never>(() => undefined) },
+    )
+    await vi.waitFor(() => expect(raw).toEqual(["channelDeclined"]))
+    expect(session.status).toBe("opening")
+    session.close()
+  })
+
+  it("lets out what it held before the error of an open that fails, then the error", async () => {
+    const failing: AgentTaskEventSource = {
+      open: async (_taskId, observer) => {
+        observer.onEvent({
+          type: "stepStart",
+          payload: { lifecycle: { turnId: "turn-1" } },
+          timestamp: 1,
+          sequence: 1,
+        })
+        throw new Error("stream refused")
+      },
+    }
+    const { session, raw } = openExisting(
+      vi.fn(async () => null),
+      failing,
+    )
+    const events: string[] = []
+    session.on("statusChange", ({ status }) => events.push(`status:${status}`))
+    session.on("turnStart", () => events.push("turnStart"))
+    session.on("error", ({ error }) => events.push(`error:${error}`))
+    session.on("raw", (event) => events.push(`raw:${event.type}`))
+    await vi.waitFor(() => expect(session.status).toBe("error"))
+
+    expect(events).toEqual([
+      // A declined channel is told when it happens; what the stream said waits for the open.
+      "raw:channelDeclined",
+      "raw:stepStart",
+      "status:streaming",
+      "turnStart",
+      "error:Failed to open Agent task: stream refused",
+      "status:error",
+    ])
+    expect(raw).toEqual(["channelDeclined", "stepStart"])
   })
 
   it("goes idle as before after a short wait when the box never says its state is sent", async () => {

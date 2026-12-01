@@ -892,15 +892,26 @@ describe("Crew 5: a drop while a turn runs", () => {
     live.write("textDelta", { text: "Done", ...turn })
     live.write("stepFinish", { reason: "stop", ...turn })
     const session = manager(tasks, source).session({ taskId: "task-1" })
-    const statuses: string[] = []
-    session.on("statusChange", ({ status }) =>
-      statuses.push(`${status}:${session.queue.map((item) => item.id).join(",")}`),
-    )
+    const events: string[] = []
+    const queue = () => session.queue.map((item) => item.id).join(",")
+    session.on("statusChange", ({ status }) => events.push(`${status}:${queue()}`))
+    session.on("turnStart", () => events.push(`turnStart:${queue()}`))
+    session.on("delta", ({ delta }) => events.push(`delta:${delta}`))
+    session.on("turnEnd", ({ reason }) => events.push(`turnEnd:${reason}`))
+    session.on("queueChange", () => events.push(`queueChange:${queue()}`))
     await vi.waitFor(() => expect(session.status).toBe("idle"))
     await new Promise((resolve) => setTimeout(resolve, 0))
 
-    // The replay ends the turn, and with it the open's idle, before the box's state is sent.
-    expect(statuses).toEqual(["streaming:", "idle:q-1"])
+    // The replay ends the turn before the box's state is sent: its events go out in their order
+    // once the state is in, so the queue is already there at `streaming`.
+    expect(events).toEqual([
+      "streaming:q-1",
+      "turnStart:q-1",
+      "queueChange:q-1",
+      "delta:Done",
+      "turnEnd:stop",
+      "idle:q-1",
+    ])
     expect(session.queue.map((item) => item.id)).toEqual(["q-1"])
     expect(source.cursors).toEqual([{ sequence: 2 }])
   })

@@ -44,6 +44,13 @@ const MAX_RECONNECT_DELAY_MS = 30_000
 // A box older than the `stateSent` frame never says its state is over: the open stops waiting
 // for it after this and goes on as it did before the frame existed.
 const BOX_STATE_TIMEOUT_MS = 2_000
+
+// What an open waiting on the box's state never holds: the open itself has no deadline, and a
+// message's `delivery` clock, an error and a declined channel are told when they happen.
+function passesHold(event: string, payload: unknown): boolean {
+  if (event === "delivery" || event === "error") return true
+  return event === "raw" && (payload as AgentTaskEvent).type === "channelDeclined"
+}
 // Every read of the chat's history counts only the chat's own rows, and the subagent's rows of the
 // same stretch come with them: counted, they filled the newest page and the chat opened empty
 // (Crew, 0.3.10: 47 of 50 rows). A Copilot that ignores `count` counts every row, as in 0.3.11.
@@ -1142,6 +1149,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
   private reportedQueueIds: Set<string> | null = null
   private boxStateHeard = false
   private boxStateWaiter: (() => void) | null = null
+  // Events of an open by `taskId` waiting on the box's state, in the order they were emitted.
+  private heldEvents: (() => void)[] | null = null
   private _backgroundTasks: readonly AgentBackgroundTask[] = []
   /** The text of each message this session sent, by its `clientMessageId`. */
   private readonly sentTexts = new Map<string, string>()
@@ -1659,6 +1668,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
 
   close(): void {
     if (this._status === "closed") return
+    // Nothing of an open still waiting on the box's state goes out after the close.
+    this.heldEvents = null
     this.setStatus("closed")
     if (this.cancelTimer) clearTimeout(this.cancelTimer)
     this.cancelTimer = null
@@ -1685,12 +1696,21 @@ class CoreAgentTaskSession implements AgentTaskSession {
       await this.loadHistory()
       if (this.isClosed()) return false
       this.openingCursor = historyCursorOf(this._history)
-      await this.ensureChannel()
-      if (this.isClosed()) return false
-      // The box's open resolves on the socket's open, before its hello, replay and state: idle
-      // then showed an empty queue that filled a moment later (Crew). The Copilot's stream never
-      // sends the frame and is not waited for.
-      if (this.connection && "replays" in this.connection) await this.boxState()
+      // What the replay and the box's state emit goes out once the state is all in: the box sends
+      // a running turn's `stepStart` before the queue, and `streaming` came out with an empty
+      // queue (Crew, dev). Held whole, so the events keep their order. Held from before the open
+      // resolves: an HTTP stream hands over frames before that.
+      this.heldEvents = []
+      try {
+        await this.ensureChannel()
+        if (this.isClosed()) return false
+        // The box's open resolves on the socket's open, before its hello, replay and state: idle
+        // then showed an empty queue that filled a moment later (Crew). The Copilot's stream
+        // never sends the frame and is not waited for.
+        if (this.connection && "replays" in this.connection) await this.boxState()
+      } finally {
+        this.releaseHeldEvents()
+      }
       if (this.isClosed()) return false
       // The replay may have opened the turn that runs on the box.
       if (this._status === "opening") this.setStatus("idle")
@@ -1701,6 +1721,12 @@ class CoreAgentTaskSession implements AgentTaskSession {
       this.setStatus("error")
       return false
     }
+  }
+
+  private releaseHeldEvents(): void {
+    const held = this.heldEvents
+    this.heldEvents = null
+    for (const release of held ?? []) release()
   }
 
   private boxState(): Promise<void> {
@@ -3443,6 +3469,10 @@ class CoreAgentTaskSession implements AgentTaskSession {
     event: K,
     payload: AgentTaskSessionEventMap[K],
   ): void {
+    if (this.heldEvents && !passesHold(event, payload)) {
+      this.heldEvents.push(() => this.emit(event, payload))
+      return
+    }
     const listeners = this.listeners.get(event)
     for (const listener of listeners ?? []) {
       try {
