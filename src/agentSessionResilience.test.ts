@@ -649,6 +649,30 @@ describe("Crew 5: a drop while a turn runs", () => {
     await expect(result).resolves.toMatchObject({ content: "Hello" })
     expect(session.status).toBe("idle")
   })
+
+  it("ends with what was heard a turn whose replay ends it before the reopen resolves", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hello ", ...turn })
+    // The rest and the end come in the replay, read before the open resolves (HTTP), and the
+    // history has only a late row of the turn before.
+    source.goOffline()
+    live.drop(new Error("network"))
+    live.write("textDelta", { text: "world", ...turn })
+    live.write("stepFinish", { reason: "stop", ...turn })
+    rows.push(row("late", "AGENT", "TEXT", { usage: { inputTokens: 1, outputTokens: 1 } }))
+    source.goOnline()
+
+    await expect(result).resolves.toMatchObject({ content: "Hello world", reason: "stop" })
+  })
 })
 
 describe("Crew 3: a send while the network is down", () => {

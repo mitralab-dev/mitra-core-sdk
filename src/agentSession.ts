@@ -1076,6 +1076,10 @@ class CoreAgentTaskSession implements AgentTaskSession {
   // A drop of the running turn reopened with no replay: what it missed is only in the history,
   // so the turn's end is read from there and not taken from what was heard live.
   private heardWithGaps = false
+  // A running turn's channel is reopening and has not said yet whether it replays. A turn's end
+  // heard meanwhile (an HTTP replay is read before the open resolves) waits here for that answer.
+  private replayUndecided = false
+  private heldTurnEnd: { compactions?: AgentTurnCompaction[] } | undefined
   // Drops in a row of the running turn's channel, which set how long the next reconnect waits.
   private reconnects = 0
   // Why the running turn's channel dropped last, told with the error when the turn gives up.
@@ -1757,6 +1761,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this._content = ""
     this.recoveryUsed = false
     this.heardWithGaps = false
+    this.heldTurnEnd = undefined
     this.reconnects = 0
     this.lastDrop = undefined
     this.recoveredTerminalReason = undefined
@@ -1971,6 +1976,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       this._content = ""
       this.recoveryUsed = false
       this.heardWithGaps = false
+      this.heldTurnEnd = undefined
       this.reconnects = 0
       this.lastDrop = undefined
       this.recoveredTerminalReason = undefined
@@ -2042,10 +2048,10 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this.openingCursor = undefined
     // Opened with no cursor, the channel goes on from a point this session does not know.
     this.heardCursor = historyCursor
-    // Until the open says it replays, a running turn's reopen may have missed frames for good:
-    // the Copilot's stream a box falls back to takes no cursor.
-    const gapsBefore = this.heardWithGaps
-    if (turnRunning && this.recoveryUsed) this.heardWithGaps = true
+    // Only the open says whether a running turn's reopen replays: the Copilot's stream a box falls
+    // back to takes no cursor, and then what the drop missed is only in the history.
+    const decidesReplay = turnRunning && this.recoveryUsed
+    if (decidesReplay) this.replayUndecided = true
     this.connectionPromise = source
       .open(
         this._taskId,
@@ -2058,6 +2064,10 @@ class CoreAgentTaskSession implements AgentTaskSession {
         historyCursor,
       )
       .then((connection) => {
+        const replays =
+          historyCursor !== undefined &&
+          (connection as Partial<ReplayingConnection>).replays === true
+        if (decidesReplay && !replays) this.heardWithGaps = true
         // A send from a session in `error` opens the channel its turn needs: dropped, the turn
         // would run with nothing here to hear it (Crew, 0.3.9).
         if (this.isClosed() || (this._status === "error" && !this.dispatching)) {
@@ -2066,13 +2076,15 @@ class CoreAgentTaskSession implements AgentTaskSession {
         }
         this.connection = connection
         this.connectedAt = Date.now()
-        this.connectionReplays =
-          historyCursor !== undefined &&
-          (connection as Partial<ReplayingConnection>).replays === true
-        if (this.connectionReplays) this.heardWithGaps = gapsBefore
+        this.connectionReplays = replays
       })
       .finally(() => {
         this.connectionPromise = null
+        if (!decidesReplay) return
+        this.replayUndecided = false
+        // An open that failed replays nothing: the held end goes to the history.
+        if (!this.connectionReplays) this.heardWithGaps = true
+        this.settleHeldTurnEnd()
       })
     return this.connectionPromise
   }
@@ -2141,6 +2153,29 @@ class CoreAgentTaskSession implements AgentTaskSession {
       if (this.recoveryPromise === recovery) this.recoveryPromise = null
     })
     this.recoveryPromise = recovery
+  }
+
+  // Read at once: a recovery still waiting to reconnect would close the turn only after its
+  // wait, up to 30 s.
+  private readTurnEnd(): void {
+    const generation = this.nextRecoveryGeneration()
+    const recovery: Promise<void> = this.recoverTurn(generation).finally(() => {
+      if (this.recoveryPromise === recovery) this.recoveryPromise = null
+    })
+    this.recoveryPromise = recovery
+  }
+
+  // A turn's end heard while the reopen had not said whether it replays: with the replay what was
+  // heard is the whole answer, without it the answer is read from the history.
+  private settleHeldTurnEnd(): void {
+    const end = this.heldTurnEnd
+    this.heldTurnEnd = undefined
+    if (!end || (this._status !== "streaming" && this._status !== "cancelled")) return
+    if (this.heardWithGaps) {
+      this.readTurnEnd()
+      return
+    }
+    this.finishTurn(this.recoveredTerminalReason ?? "stop", this.recoveredTerminalUsage, end)
   }
 
   // The error a given-up turn rejects with, saying the drop that started it as the channel's own
@@ -2557,17 +2592,12 @@ class CoreAgentTaskSession implements AgentTaskSession {
         }
         if (reason === "stop" || reason === "endTurn") {
           this.rememberFinishedTurn(lifecycle)
-          if (this.heardWithGaps) {
+          if (this.heardWithGaps || this.replayUndecided) {
             this.recoveredTerminalReason = reason
             this.recoveredTerminalUsage = usage
             this.recoveredTerminalCompactions = compactions
-            // Read at once: a recovery still waiting to reconnect would close the turn only
-            // after its wait, up to 30 s.
-            const generation = this.nextRecoveryGeneration()
-            const recovery: Promise<void> = this.recoverTurn(generation).finally(() => {
-              if (this.recoveryPromise === recovery) this.recoveryPromise = null
-            })
-            this.recoveryPromise = recovery
+            if (this.replayUndecided) this.heldTurnEnd = end
+            else this.readTurnEnd()
           } else {
             this.finishTurn(reason, usage, end)
           }
