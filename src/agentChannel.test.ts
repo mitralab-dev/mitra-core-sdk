@@ -3,6 +3,7 @@ import {
   AgentDirectChannel,
   boxRoute,
   isChannelHostAllowed,
+  sleep,
   type AgentFetch,
   type AgentWebSocketConstructor,
 } from "./agentChannel"
@@ -100,6 +101,14 @@ class FakeWebSocket {
 }
 
 const WebSocketImpl = FakeWebSocket as unknown as AgentWebSocketConstructor
+
+// The box ends what it sends a new connection with `stateSent`: an open by taskId waits for it.
+async function boxStateSent(): Promise<FakeWebSocket> {
+  await vi.waitFor(() => expect(FakeWebSocket.last().readyState).toBe(1))
+  const socket = FakeWebSocket.last()
+  socket.receive("stateSent")
+  return socket
+}
 
 class FallbackSource implements AgentTaskEventSource {
   readonly observers: AgentTaskEventObserver[] = []
@@ -432,7 +441,7 @@ describe("Agent direct channel", () => {
     expect(tasks.sendInput).not.toHaveBeenCalled()
   })
 
-  it("does not redial a socket another open superseded, and reopens without a replay", async () => {
+  it("does not redial a socket another open superseded, and the session reopens with the replay", async () => {
     const tasks = createTasks(offer(BOX_URL, 2))
     const { session, raw } = open(tasks)
 
@@ -442,7 +451,8 @@ describe("Agent direct channel", () => {
     FakeWebSocket.last().drop(4409)
 
     await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2))
-    expect(FakeWebSocket.last().sent).toEqual([])
+    FakeWebSocket.last().receive("hello", { threadId: "thread-1", lastSequence: 3 })
+    expect(FakeWebSocket.last().sent).toEqual([{ type: "replay", fromSequence: 3 }])
     expect(raw.some((event) => event.type === "channelReconnecting")).toBe(false)
   })
 
@@ -698,6 +708,7 @@ describe("Agent direct channel", () => {
     const session = manager.session({ taskId: "task-1" })
 
     session.send("hello")
+    await boxStateSent()
     await vi.waitFor(() => expect(FakeWebSocket.last().sent).toHaveLength(1))
     expect(tasks.channel).toHaveBeenCalledWith("task-1")
     expect(tasks.sendInput).not.toHaveBeenCalled()
@@ -3038,6 +3049,7 @@ describe("Agent direct channel on a second tab of a chat with a turn running", (
     const session = manager.session({ taskId: "task-1" })
     const turnEnds: string[] = []
     session.on("turnEnd", ({ reason, content }) => turnEnds.push(`${reason}:${content}`))
+    await boxStateSent()
     await vi.waitFor(() => expect(session.status).toBe("idle"))
 
     const result = session.sendAndWait("Then birds", { mode: "queue" })
@@ -3089,8 +3101,8 @@ describe("Agent direct channel on a second tab of a chat with a turn running", (
     const turnEnds: string[] = []
     session.on("turnStart", turnStarts)
     session.on("turnEnd", ({ reason, content }) => turnEnds.push(`${reason}:${content}`))
+    const socket = await boxStateSent()
     await vi.waitFor(() => expect(session.status).toBe("idle"))
-    const socket = FakeWebSocket.last()
     // The message waits on the turn baseline while the replay says a turn runs.
     let releaseBaseline!: () => void
     tasks.listMessages.mockImplementationOnce(
@@ -3211,5 +3223,22 @@ describe("Agent direct channel with a history page that starts after the running
 
     expect(session.history.map((item) => item.id)).toEqual(["r1", "r2", "r3", "live:user:cm-n"])
     session.close()
+  })
+})
+
+describe("sleep", () => {
+  it("takes its abort listener off the signal when it ends on time", async () => {
+    vi.useFakeTimers()
+    try {
+      const abort = new AbortController()
+      const removed = vi.spyOn(abort.signal, "removeEventListener")
+      const slept = sleep(1_000, abort.signal)
+      await vi.advanceTimersByTimeAsync(1_000)
+      await slept
+
+      expect(removed).toHaveBeenCalledWith("abort", expect.any(Function))
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -1,8 +1,11 @@
 import {
   AgentDirectChannel,
   isSubagentFrame,
+  lostTurnFrame,
   newClientMessageId,
+  sleep,
   type AgentDirectChannelOptions,
+  type ReplayingConnection,
 } from "./agentChannel"
 import { AgentTaskTurnError } from "./agentTurnError"
 import type { AgentTasksModule } from "./modules/agentTasks"
@@ -35,14 +38,27 @@ const DELIVERY_DELAY_MS = 20_000
 // start missing, and the next `loadOlder` goes on from the oldest row it brought.
 const MAX_TURN_START_READS = 10
 const RECONCILE_DELAY_MS = 1_000
-// Every read of the chat's history asks for its own thread: a subagent's rows filled the newest
-// page and the chat opened empty (Crew, 0.3.10: 47 of 50 rows). A Copilot that ignores `thread`
-// still answers them, and `rootItemsOf` leaves them out.
-const ROOT_HISTORY = {
+// A running turn's channel is reopened on every drop: at once, then 1, 2, 4... s up to this.
+const RECONNECT_BASE_DELAY_MS = 1_000
+const MAX_RECONNECT_DELAY_MS = 30_000
+// A box older than the `stateSent` frame never says its state is over: the open stops waiting
+// for it after this and goes on as it did before the frame existed.
+const BOX_STATE_TIMEOUT_MS = 2_000
+
+// What an open waiting on the box's state never holds: the open itself has no deadline, and a
+// message's `delivery` clock, an error and a declined channel are told when they happen.
+function passesHold(event: string, payload: unknown): boolean {
+  if (event === "delivery" || event === "error") return true
+  return event === "raw" && (payload as AgentTaskEvent).type === "channelDeclined"
+}
+// Every read of the chat's history counts only the chat's own rows, and the subagent's rows of the
+// same stretch come with them: counted, they filled the newest page and the chat opened empty
+// (Crew, 0.3.10: 47 of 50 rows). A Copilot that ignores `count` counts every row, as in 0.3.11.
+const HISTORY = {
   sort: "createdAt,desc",
   kinds: "all",
   include: "plan",
-  thread: "root",
+  count: "root",
 } as const
 // About 3 s at the poll interval: the Copilot writes the closing row right after the terminal.
 const ENDED_POLLS_BEFORE_NEWEST = 3
@@ -542,7 +558,7 @@ export interface AgentTaskSession {
    */
   loadOlder(options?: { limit?: number }): Promise<readonly AgentTimelineItem[]>
   /**
-   * Reads the pieces of the subagent the tool call `toolId` spawned, which `history` leaves out:
+   * Reads only the pieces of the subagent the tool call `toolId` spawned, which `history` also holds:
    * the newest `limit` rows (the Copilot's page size without it), or the ones before `before`.
    * Resolves with them in the box's order, whether there are older ones, and the `before` that
    * reads the page before this one.
@@ -669,8 +685,9 @@ function refusalSentence(error: unknown): string | undefined {
   return typeof sentence === "string" && sentence.trim() ? sentence : undefined
 }
 
-function delay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds))
+function reconnectDelayOf(attempt: number): number {
+  if (attempt === 0) return 0
+  return Math.min(RECONNECT_BASE_DELAY_MS * 2 ** (attempt - 1), MAX_RECONNECT_DELAY_MS)
 }
 
 // With no mode the box lets T3 decide, as it always did; queue and steer are asked on purpose.
@@ -833,6 +850,11 @@ function hasOlderRows(page: Page<AgentMessage>): boolean {
   return page.page.totalPages > page.page.number + 1
 }
 
+// A person's message in the chat itself: a subagent's rows open no turn of the chat.
+function opensTurn(message: AgentMessage): boolean {
+  return message.sender === "USER" && message.parentToolId === undefined
+}
+
 // Rows joined from several reads, as one page that says whether the Copilot has rows before them.
 function pageWithOlder(content: AgentMessage[], older: boolean): Page<AgentMessage> {
   const size = content.length
@@ -970,12 +992,6 @@ function parentToolIdOfItem(item: AgentTimelineItem): string | undefined {
   return item.kind === "tool" ? item.tool.parentToolId : item.parentToolId
 }
 
-// The items of the chat's own thread: a subagent's pieces are read by `loadSubagent`. Filtered by
-// item, not by row, so the paging still steps over the rows an older Copilot answers.
-function rootItemsOf(messages: readonly AgentMessage[]): AgentTimelineItem[] {
-  return messages.map(toAgentTimelineItem).filter((item) => parentToolIdOfItem(item) === undefined)
-}
-
 function liveAtOf(event: AgentTaskEvent): string {
   return new Date(typeof event.timestamp === "number" ? event.timestamp : Date.now()).toISOString()
 }
@@ -1055,6 +1071,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
     Set<(payload: unknown) => void>
   >()
   private connection: AgentTaskEventConnection | null = null
+  // The open channel is the box's, asked for the replay from a cursor (`ReplayingConnection`).
+  private connectionReplays = false
   private connectionAbort: AbortController | null = null
   private connectionPromise: Promise<void> | null = null
   private openingPromise: Promise<boolean> | null = null
@@ -1062,12 +1080,31 @@ class CoreAgentTaskSession implements AgentTaskSession {
   private dispatching = false
   // Resolves true once the box admitted the prompt in flight; false when it never became a turn.
   private dispatch: Promise<boolean> | null = null
+  // The running turn lost its channel at least once.
   private recoveryUsed = false
+  // A drop of the running turn reopened with no replay: what it missed is only in the history,
+  // so the turn's end is read from there and not taken from what was heard live.
+  private heardWithGaps = false
+  // A running turn's channel is reopening and has not said yet whether it replays. Its frames
+  // (an HTTP replay is read before the open resolves) wait here, in order, for that answer.
+  private replayUndecided = false
+  private framesBeforeReplay: AgentTaskEvent[] = []
+  // Drops in a row of the running turn's channel, which set how long the next reconnect waits.
+  private reconnects = 0
+  // Why the running turn's channel dropped last, told with the error when the turn gives up.
+  private lastDrop: unknown
+  private connectedAt: number | undefined
+  // The channel dropped with no turn running and stays closed: the next send reads the history
+  // before opening it, as `session({ taskId })` does.
+  private historyBehind = false
+  private catchUp: Promise<void> | null = null
   // Turns the server already ended. A box flushes the text it had buffered for a stopped turn
   // after the interrupted terminal (dev, 2026-09-14); that text must not open a turn of its own.
   private readonly finishedTurnIds: string[] = []
   private recoveryPromise: Promise<void> | null = null
   private recoveryGeneration = 0
+  // Cancels the running recovery's waits, so a close or a newer recovery leaves no timer behind.
+  private recoveryAbort: AbortController | null = null
   private recoveredTerminalReason: string | undefined
   private recoveredTerminalUsage: AgentTurnUsage | undefined
   private recoveredTerminalCompactions: AgentTurnCompaction[] | undefined
@@ -1077,6 +1114,9 @@ class CoreAgentTaskSession implements AgentTaskSession {
   // stream a dropped session falls back to replays the turn from what the history has, so it
   // repeats frames the box socket already delivered.
   private readonly turnIds = new Set<string>()
+  // The turn the box announced last with `stepStart`, the one this session follows. `turnIds`
+  // also holds the ids of queued messages' frames, so its newest is not always this turn.
+  private runningTurnId: string | undefined
   private turnSequenceHigh = -1
   private cancelTimer: ReturnType<typeof setTimeout> | null = null
   // Messages leave in the order they were sent: each one is handed over only after the one
@@ -1103,6 +1143,14 @@ class CoreAgentTaskSession implements AgentTaskSession {
   private readonly subagentsById = new Map<string, AgentSubagent>()
   private readonly subagentSequences = new Map<string, number>()
   private queueItems: AgentQueueItem[] = []
+  // The ids the box put in T3's queue on the connection it opened last, kept until its
+  // `stateSent`: what the session holds and the box did not report left the queue while nothing
+  // here heard it. Null once settled, or with no connection to settle.
+  private reportedQueueIds: Set<string> | null = null
+  private boxStateHeard = false
+  private boxStateWaiter: (() => void) | null = null
+  // Events of an open by `taskId` waiting on the box's state, in the order they were emitted.
+  private heldEvents: (() => void)[] | null = null
   private _backgroundTasks: readonly AgentBackgroundTask[] = []
   /** The text of each message this session sent, by its `clientMessageId`. */
   private readonly sentTexts = new Map<string, string>()
@@ -1110,12 +1158,15 @@ class CoreAgentTaskSession implements AgentTaskSession {
   // emits it in its place in the stream, so a turn delivered in one tick gives the same events as
   // one spaced out; the admission the send awaits only covers a box or a Copilot that names none.
   private readonly acceptedIds: string[] = []
-  // Taken by the first channel of `session({ taskId })`; no later channel asks for a replay.
+  // Taken by the first channel of `session({ taskId })`, or by the one a send reopens after an
+  // idle drop; no other channel asks for a replay.
   private openingCursor: AgentHistoryCursor | undefined
+  // The newest box sequence this session heard on the channel, kept as the channel's own redial
+  // keeps its cursor: a running turn's channel reopened by the session replays from here.
+  private heardCursor: AgentHistoryCursor | undefined
   private historyLimit: number | undefined
   private _hasOlder = false
-  // The oldest row read so far, kept or not: a page of a Copilot that ignores `thread=root` can
-  // be all subagent rows, and reading before the oldest kept row would read it again (#162).
+  // The oldest row read so far: the next page back reads before it (#162).
   private olderCursor: string | undefined
   // Moves whenever `history` is replaced, so a `loadOlder` still reading drops what it read.
   private historyGeneration = 0
@@ -1224,21 +1275,31 @@ class CoreAgentTaskSession implements AgentTaskSession {
       if (this._status !== "streaming") return
       this.setStatus("cancelled")
       this.emit("cancelled", {})
-      if (this.cancelTimer) clearTimeout(this.cancelTimer)
-      this.cancelTimer = setTimeout(() => {
-        this.cancelTimer = null
-        if (this._status === "cancelled") {
-          const error = new AgentTaskTurnError(
-            "Agent turn cancellation was not acknowledged before the safety timeout.",
-          )
-          this.emit("error", { error: error.message, compactions: [] })
-          this.failTurn(error)
-        }
-      }, CANCEL_SAFETY_MS)
+      this.armCancelTimer()
     } catch (error) {
       this.emitError("Failed to cancel Agent task", error)
       throw error
     }
+  }
+
+  private armCancelTimer(): void {
+    if (this.cancelTimer) clearTimeout(this.cancelTimer)
+    this.cancelTimer = setTimeout(() => {
+      this.cancelTimer = null
+      if (this._status !== "cancelled") return
+      // With the channel down and its reconnect pending, the box cannot acknowledge the stop: the
+      // wait starts over, or the reconnect, which can wait up to 30 s, would bring the
+      // `interrupted` terminal in its replay to a turn already failed.
+      if (!this.connection && this.recoveryPromise) {
+        this.armCancelTimer()
+        return
+      }
+      const error = new AgentTaskTurnError(
+        "Agent turn cancellation was not acknowledged before the safety timeout.",
+      )
+      this.emit("error", { error: error.message, compactions: [] })
+      this.failTurn(error)
+    }, CANCEL_SAFETY_MS)
   }
 
   respondApproval(approved: boolean): void {
@@ -1268,7 +1329,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     const generation = this.historyGeneration
     const page = await this.dependencies.tasks.listMessages(this._taskId, {
       ...(options.limit !== undefined ? { size: options.limit } : {}),
-      ...ROOT_HISTORY,
+      ...HISTORY,
     })
     this.historyLimit = options.limit
     // A page that replaces the history (the open) is read back to the start of its turn, as on
@@ -1310,7 +1371,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     const whole = page && (await this.backToTurnStart(page, size, generation))
     if (!whole) return []
     this.olderCursor = whole.content[whole.content.length - 1]?.id ?? before
-    const rows = rootItemsOf([...whole.content].reverse())
+    const rows = [...whole.content].reverse().map(toAgentTimelineItem)
     const rowsLog = [...rows].reverse().find((item) => item.boxLog !== undefined)?.boxLog
     const liveComparable =
       this.rowsInChannelLog &&
@@ -1370,7 +1431,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       const page = await this.dependencies.tasks.listMessages(this._taskId!, {
         before,
         ...(size !== undefined ? { size } : {}),
-        ...ROOT_HISTORY,
+        ...HISTORY,
       })
       return generation !== this.historyGeneration || this.isClosed() ? null : page
     } catch (error) {
@@ -1394,7 +1455,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     let reads = 0
     while (hasOlderRows(last) && reads < MAX_TURN_START_READS) {
       const oldest = content[content.length - 1]
-      if (!oldest || oldest.sender === "USER") break
+      if (!oldest || opensTurn(oldest)) break
       reads++
       const older = await this.readBefore(oldest.id, size, generation)
       if (!older) return null
@@ -1402,7 +1463,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       const known = new Set(content.map((message) => message.id))
       if (older.content.some((message) => known.has(message.id))) break
       last = older
-      const start = older.content.findIndex((message) => message.sender === "USER")
+      const start = older.content.findIndex(opensTurn)
       if (start >= 0) {
         const left = start + 1 < older.content.length
         content = [...content, ...older.content.slice(0, start + 1)]
@@ -1432,7 +1493,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
         older = await this.dependencies.tasks.listMessages(this._taskId, {
           before: oldest.id,
           ...(this.historyLimit !== undefined ? { size: this.historyLimit } : {}),
-          ...ROOT_HISTORY,
+          ...HISTORY,
         })
       } catch (error) {
         if (generation !== this.historyGeneration || this.isClosed()) return
@@ -1446,14 +1507,14 @@ class CoreAgentTaskSession implements AgentTaskSession {
   }
 
   private reachesHistory(page: Page<AgentMessage>): boolean {
-    const oldest = rootItemsOf(page.content).pop()
+    const oldest = page.content.map(toAgentTimelineItem).pop()
     return oldest !== undefined && this._history.some((item) => samePiece(item, oldest))
   }
 
   // Newest first, as the Copilot answers. Once rows before the page were read, a row the history
   // does not hold at all (one the session never heard) is still inside the gap.
   private skipsRows(page: Page<AgentMessage>, extended: boolean): boolean {
-    const rows = rootItemsOf(page.content)
+    const rows = page.content.map(toAgentTimelineItem)
     const first = rows[rows.length - 1]
     if (!first) return false
     const anchor = this._history.findIndex((item) => samePiece(item, first))
@@ -1472,7 +1533,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
   // `loadOlder` (#145). A page that does not reach the history it already has replaces it.
   private replaceHistory(page: Page<AgentMessage>): void {
     const oldest = oldestRowOf(this._history)?.id
-    const rows = rootItemsOf([...page.content].reverse())
+    const rows = [...page.content].reverse().map(toAgentTimelineItem)
     const rowsLog = [...rows].reverse().find((item) => item.boxLog !== undefined)?.boxLog
     const liveComparable =
       this.rowsInChannelLog &&
@@ -1607,6 +1668,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
 
   close(): void {
     if (this._status === "closed") return
+    // Nothing of an open still waiting on the box's state goes out after the close.
+    this.heldEvents = null
     this.setStatus("closed")
     if (this.cancelTimer) clearTimeout(this.cancelTimer)
     this.cancelTimer = null
@@ -1614,7 +1677,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this.connectionAbort = null
     this.connection?.close()
     this.connection = null
-    this.recoveryGeneration += 1
+    this.settleBoxStateWait()
+    this.nextRecoveryGeneration()
     for (const delivery of this.deliveries.values()) clearTimeout(delivery.timer)
     this.deliveries.clear()
     const closedError = new Error("Agent task session is closed.")
@@ -1632,7 +1696,21 @@ class CoreAgentTaskSession implements AgentTaskSession {
       await this.loadHistory()
       if (this.isClosed()) return false
       this.openingCursor = historyCursorOf(this._history)
-      await this.ensureChannel()
+      // What the replay and the box's state emit goes out once the state is all in: the box sends
+      // a running turn's `stepStart` before the queue, and `streaming` came out with an empty
+      // queue (Crew, dev). Held whole, so the events keep their order. Held from before the open
+      // resolves: an HTTP stream hands over frames before that.
+      this.heldEvents = []
+      try {
+        await this.ensureChannel()
+        if (this.isClosed()) return false
+        // The box's open resolves on the socket's open, before its hello, replay and state: idle
+        // then showed an empty queue that filled a moment later (Crew). The Copilot's stream
+        // never sends the frame and is not waited for.
+        if (this.connection && "replays" in this.connection) await this.boxState()
+      } finally {
+        this.releaseHeldEvents()
+      }
       if (this.isClosed()) return false
       // The replay may have opened the turn that runs on the box.
       if (this._status === "opening") this.setStatus("idle")
@@ -1643,6 +1721,55 @@ class CoreAgentTaskSession implements AgentTaskSession {
       this.setStatus("error")
       return false
     }
+  }
+
+  private releaseHeldEvents(): void {
+    const held = this.heldEvents
+    this.heldEvents = null
+    for (const release of held ?? []) release()
+  }
+
+  private boxState(): Promise<void> {
+    if (this.boxStateHeard) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        this.boxStateWaiter = null
+        resolve()
+      }
+      const timer = setTimeout(done, BOX_STATE_TIMEOUT_MS)
+      this.boxStateWaiter = done
+    })
+  }
+
+  private settleBoxStateWait(): void {
+    this.boxStateWaiter?.()
+  }
+
+  private expectBoxState(): void {
+    this.boxStateHeard = false
+    this.reportedQueueIds = new Set()
+  }
+
+  private noteReportedQueued(payload: Record<string, unknown> | null): void {
+    const id = payload?.clientMessageId ?? asObject(payload?.lifecycle)?.clientMessageId
+    if (typeof id !== "string" || typeof payload?.position !== "number") return
+    if (payload.cancelled !== true) this.reportedQueueIds?.add(id)
+  }
+
+  // Only the queue is settled: the box does not send again the subagents that ended.
+  private boxStateSent(): void {
+    this.boxStateHeard = true
+    const reported = this.reportedQueueIds
+    this.reportedQueueIds = null
+    if (reported) {
+      const kept = this.queueItems.filter((item) => reported.has(item.id))
+      if (kept.length !== this.queueItems.length) {
+        this.queueItems = kept
+        this.emit("queueChange", { queue: this.queue })
+      }
+    }
+    this.settleBoxStateWait()
   }
 
   private startDispatch(
@@ -1702,7 +1829,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     if (this.isClosed()) return this.handOverAfterClose(input, clientMessageId, waiter)
     // A cold box takes 5 to 10 s to open the channel, and a page that navigates away closes the
     // session in the meantime (conversation 73183). The close aborts the opening.
-    await this.ensureChannel().catch((error: unknown) => {
+    await this.reopenChannel().catch((error: unknown) => {
       if (!this.isClosed()) throw error
     })
     if (this.isClosed()) return this.handOverAfterClose(input, clientMessageId, waiter)
@@ -1715,10 +1842,13 @@ class CoreAgentTaskSession implements AgentTaskSession {
     }
     this._content = ""
     this.recoveryUsed = false
+    this.heardWithGaps = false
+    this.reconnects = 0
+    this.lastDrop = undefined
     this.recoveredTerminalReason = undefined
     this.recoveredTerminalUsage = undefined
     this.recoveredTerminalCompactions = undefined
-    this.recoveryGeneration += 1
+    this.nextRecoveryGeneration()
     this.activeWaiter = waiter
     this.setStatus("streaming")
     this.emit("turnStart", {})
@@ -1926,10 +2056,13 @@ class CoreAgentTaskSession implements AgentTaskSession {
     if (this._status !== "streaming" && this._status !== "cancelled") {
       this._content = ""
       this.recoveryUsed = false
+      this.heardWithGaps = false
+      this.reconnects = 0
+      this.lastDrop = undefined
       this.recoveredTerminalReason = undefined
       this.recoveredTerminalUsage = undefined
       this.recoveredTerminalCompactions = undefined
-      this.recoveryGeneration += 1
+      this.nextRecoveryGeneration()
       // What the history held before this turn, so a recovery finds this turn's answer and not
       // the one before it. The history already loaded is that, up to the turn just ended.
       this.turnBaselineIds = new Set(this._history.map((item) => item.id))
@@ -1988,72 +2121,228 @@ class CoreAgentTaskSession implements AgentTaskSession {
     // was before the direct channel. A chat with an agent asks, and the Copilot has the last
     // word: a refusal such as RUNTIME_NOT_T3 is a `channelDeclined` and the same stream.
     const source = this._task?.agentId ? this.dependencies.channel : this.dependencies.eventSource
-    const historyCursor = this.openingCursor
+    // A running turn's channel always asks for the replay from the newest frame heard, whoever
+    // reopens it: the recovery, or a message sent while the recovery waits.
+    const turnRunning = this._status === "streaming" || this._status === "cancelled"
+    const historyCursor = this.openingCursor ?? (turnRunning ? this.heardCursor : undefined)
     this.openingCursor = undefined
+    // Opened with no cursor, the channel goes on from a point this session does not know.
+    this.heardCursor = historyCursor
+    this.expectBoxState()
+    // Only the open says whether a running turn's reopen replays: the Copilot's stream a box falls
+    // back to takes no cursor, and then what the drop missed is only in the history.
+    const decidesReplay = turnRunning && this.recoveryUsed
+    if (decidesReplay) this.replayUndecided = true
+    // Whether the stream this open got, even one that ended at once, replayed from the cursor.
+    let openedWithoutReplay = false
+    // A drop heard while the frames wait is handled after them, for the turn they leave running.
+    let dropBeforeReplay: { error: unknown } | undefined
     this.connectionPromise = source
       .open(
         this._taskId,
         {
-          onEvent: (event) => this.handleEvent(event),
-          onDisconnect: (error) => this.handleDisconnect(error),
+          onEvent: (event) => {
+            if (this.replayUndecided) this.framesBeforeReplay.push(event)
+            else this.handleEvent(event)
+          },
+          onDisconnect: (error) => {
+            if (this.replayUndecided) dropBeforeReplay = { error }
+            else this.handleDisconnect(error)
+          },
         },
         abort.signal,
         this.options.transport,
         historyCursor,
       )
       .then((connection) => {
+        const replays =
+          historyCursor !== undefined &&
+          (connection as Partial<ReplayingConnection>).replays === true
+        openedWithoutReplay = !replays
         // A send from a session in `error` opens the channel its turn needs: dropped, the turn
         // would run with nothing here to hear it (Crew, 0.3.9).
         if (this.isClosed() || (this._status === "error" && !this.dispatching)) {
           connection.close()
           return
         }
+        // A stream that ended before its open resolved (HTTP reads it with microtasks only) already
+        // told the session it dropped: kept, the session would follow a dead link with nothing to
+        // say so.
+        if (this.connectionAbort !== abort || dropBeforeReplay) {
+          connection.close()
+          return
+        }
         this.connection = connection
+        this.connectedAt = Date.now()
+        this.connectionReplays = replays
       })
       .finally(() => {
         this.connectionPromise = null
+        if (!decidesReplay) return
+        this.replayUndecided = false
+        if (openedWithoutReplay) this.heardWithGaps = true
+        const frames = this.framesBeforeReplay
+        this.framesBeforeReplay = []
+        if (!this.isClosed()) for (const frame of frames) this.handleEvent(frame)
+        if (dropBeforeReplay) this.handleDisconnect(dropBeforeReplay.error)
       })
     return this.connectionPromise
   }
 
-  private handleDisconnect(error?: unknown): void {
-    this.connection = null
-    this.connectionAbort = null
-    if (this.isClosed()) return
-    if (this._status !== "streaming" && this._status !== "cancelled") return
-    if (this.recoveryUsed) {
-      const disconnectError = new Error("Agent live channel disconnected after one recovery.")
-      this.failLiveChannel(error ?? disconnectError, disconnectError)
-      return
+  // Moves as the channel's cursor does. A hello naming another log, or one short of the cursor,
+  // is another box: nothing heard before counts in it.
+  private noteHeard(event: AgentTaskEvent, payload: Record<string, unknown> | null): boolean {
+    const heard = this.heardCursor
+    let otherBox = false
+    if (event.type === "hello" && heard !== undefined) {
+      const log = payload?.boxLog
+      const last = payload?.lastSequence
+      if (
+        (typeof log === "number" && heard.boxLog !== undefined && log !== heard.boxLog) ||
+        (typeof last === "number" && last < heard.sequence)
+      ) {
+        this.heardCursor = undefined
+        otherBox = true
+      }
     }
-    this.recoveryUsed = true
-    const generation = ++this.recoveryGeneration
-    this.recoveryPromise = this.recoverTurn(generation).finally(() => {
-      this.recoveryPromise = null
-    })
+    if (typeof event.sequence !== "number") return otherBox
+    if (this.heardCursor !== undefined && event.sequence <= this.heardCursor.sequence) {
+      return otherBox
+    }
+    const log =
+      event.type === "hello" && typeof payload?.boxLog === "number"
+        ? payload.boxLog
+        : this.channelLog
+    this.heardCursor = { sequence: event.sequence, ...(log === undefined ? {} : { boxLog: log }) }
+    return otherBox
   }
 
-  private async recoverTurn(generation: number): Promise<void> {
+  // The box the reopened channel reached is not the one the running turn ran on: nothing will
+  // ever end that turn. Closed as interrupted, as the channel's own redial does with a box that
+  // is gone, so the next message opens a turn of its own instead of waiting on a dead one.
+  private endTurnOfGoneBox(): void {
+    if (!this.recoveryUsed) return
+    if (this._status !== "streaming" && this._status !== "cancelled") return
+    this.handleEvent(lostTurnFrame(this.runningTurnId))
+  }
+
+  private handleDisconnect(error?: unknown): void {
+    const connectedAt = this.connectedAt
+    this.connection = null
+    this.connectionReplays = false
+    this.connectionAbort = null
+    this.connectedAt = undefined
+    this.settleBoxStateWait()
+    if (this.isClosed()) return
+    // Unless the turn's recovery opens it again, nothing hears the box until the next send opens
+    // the channel, and the box may run a turn meanwhile (the next queued message, a routine):
+    // that send reads the history first.
+    this.historyBehind = true
+    if (this._status !== "streaming" && this._status !== "cancelled") return
+    // A running turn is never left deaf: every drop is reconnected, as a reload does, until the
+    // turn ends or the channel cannot be opened. Giving up after one recovery left the Crew app
+    // deaf mid-turn until a reload (iOS suspends it, the network switches). Drops in a row wait
+    // longer each time; a channel that held a while starts over with an immediate reconnect.
+    if (connectedAt !== undefined && Date.now() - connectedAt >= MAX_RECONNECT_DELAY_MS) {
+      this.reconnects = 0
+    }
+    this.reconnects += 1
+    this.lastDrop = error
+    this.recoveryUsed = true
+    const generation = this.nextRecoveryGeneration()
+    const recovery: Promise<void> = this.recoverTurn(generation, this.reconnects).finally(() => {
+      if (this.recoveryPromise === recovery) this.recoveryPromise = null
+    })
+    this.recoveryPromise = recovery
+  }
+
+  // Read at once: a recovery still waiting to reconnect would close the turn only after its
+  // wait, up to 30 s.
+  private readTurnEnd(): void {
+    const generation = this.nextRecoveryGeneration()
+    const recovery: Promise<void> = this.recoverTurn(generation).finally(() => {
+      if (this.recoveryPromise === recovery) this.recoveryPromise = null
+    })
+    this.recoveryPromise = recovery
+  }
+
+  // The error a given-up turn rejects with, saying the drop that started it as the channel's own
+  // redial does.
+  private recoveryFailure(error: unknown): Error {
+    const drop = this.lastDrop
+    if (drop === undefined) return error instanceof Error ? error : new Error(errorMessage(error))
+    return new Error(`${errorMessage(error)} (after: ${errorMessage(drop)})`, { cause: error })
+  }
+
+  private nextRecoveryGeneration(): number {
+    this.recoveryAbort?.abort()
+    this.recoveryAbort = null
+    return ++this.recoveryGeneration
+  }
+
+  // `attempt` counts the drops in a row that started this recovery; none for a turn's end heard
+  // live, which only reads the history.
+  private async recoverTurn(generation: number, attempt = 0): Promise<void> {
+    const abort = new AbortController()
+    this.recoveryAbort = abort
+    const wait = attempt > 0 ? reconnectDelayOf(attempt - 1) : 0
+    if (wait > 0) await sleep(wait, abort.signal)
+    if (
+      generation !== this.recoveryGeneration ||
+      this.isClosed() ||
+      (this._status !== "streaming" && this._status !== "cancelled")
+    ) {
+      return
+    }
+    // A drop reopens with the replay from the newest frame heard, as the channel's own redial
+    // does: the box sends what the drop missed, the stop's terminal included, and nothing twice.
+    // Reopened without it, the channel went on from now: deltas went missing until the turn's
+    // end and a stop's terminal was lost (dev, 2026-11-30).
+    const replayFrom = attempt > 0 ? this.heardCursor : undefined
+    // Only a channel that cannot be opened gives the turn up, and only from the recovery in
+    // charge: a newer one may be reopening it already.
     try {
       await this.ensureChannel()
-      while (
-        generation === this.recoveryGeneration &&
-        !this.isClosed() &&
-        (this._status === "streaming" || this._status === "cancelled")
-      ) {
-        // A stop already sent makes the persisted answer the stopped turn's, not a full one.
-        const reason =
-          this.recoveredTerminalReason ??
-          (this._status === "cancelled" ? "interrupted" : "reconciled")
-        if (await this.reconcilePersistedTurn(reason)) return
-        // Polled even with no one waiting (a `send`, or a `sendAndWait` past its `timeoutMs`): the
-        // turn is the session's, and only its end lets the next message have a turn of its own.
-        await delay(RECONCILE_DELAY_MS)
-      }
     } catch (error) {
-      if (this.isClosed()) return
-      const recoveryError = error instanceof Error ? error : new Error(errorMessage(error))
-      this.failLiveChannel(error, recoveryError)
+      if (this.isClosed() || generation !== this.recoveryGeneration) return
+      this.failLiveChannel(error, this.recoveryFailure(error))
+      return
+    }
+    if (generation === this.recoveryGeneration) this.historyBehind = false
+    if (replayFrom !== undefined && this.connectionReplays) {
+      // The replay brings what the drop missed and the turn's end live: the history is read once,
+      // for `history`, and ends nothing. Read every second until the end (dev: 49 reads, each a
+      // `historyLoaded`), it also took a late row of the turn before as this turn's answer.
+      await this.rereadRunningTurn().catch(() => undefined)
+      return
+    }
+    let failedReads = 0
+    while (
+      generation === this.recoveryGeneration &&
+      !this.isClosed() &&
+      (this._status === "streaming" || this._status === "cancelled")
+    ) {
+      // A stop already sent makes the persisted answer the stopped turn's, not a full one.
+      const reason =
+        this.recoveredTerminalReason ??
+        (this._status === "cancelled" ? "interrupted" : "reconciled")
+      try {
+        if (await this.reconcilePersistedTurn(reason)) return
+        failedReads = 0
+      } catch (error) {
+        // A failed history read is tried again on the next poll; the channel is still up. Reads
+        // failing for as long as the longest reconnect wait (a 401) give the turn up, as a channel
+        // that cannot open does: with no answer to read, the turn would never end here.
+        failedReads += 1
+        if (failedReads * RECONCILE_DELAY_MS >= MAX_RECONNECT_DELAY_MS) {
+          if (this.isClosed() || generation !== this.recoveryGeneration) return
+          this.failLiveChannel(error, this.recoveryFailure(error))
+          return
+        }
+      }
+      // Polled even with no one waiting (a `send`, or a `sendAndWait` past its `timeoutMs`): the
+      // turn is the session's, and only its end lets the next message have a turn of its own.
+      await sleep(RECONCILE_DELAY_MS, abort.signal)
     }
   }
 
@@ -2061,24 +2350,30 @@ class CoreAgentTaskSession implements AgentTaskSession {
     if (!this._taskId) return
     const page = await this.dependencies.tasks.listMessages(this._taskId, {
       size: 100,
-      ...ROOT_HISTORY,
+      ...HISTORY,
     })
     this.turnBaselineIds = new Set(page.content.map((message) => message.id))
   }
 
-  private async reconcilePersistedTurn(reason: string): Promise<boolean> {
-    if (!this._taskId) return false
+  private async rereadRunningTurn(): Promise<AgentMessage[] | undefined> {
+    if (!this._taskId) return undefined
     const page = await this.dependencies.tasks.listMessages(this._taskId, {
       size: 100,
-      ...ROOT_HISTORY,
+      ...HISTORY,
     })
     await this.rereadHistory(page)
     this.emit("historyLoaded", { history: this.history })
+    return page.content
+  }
+
+  private async reconcilePersistedTurn(reason: string): Promise<boolean> {
+    const content = await this.rereadRunningTurn()
+    if (!content) return false
     // The Copilot writes a turn's rows while it runs (dev, 2026-10-19), and an earlier turn's
     // answer can land after the baseline was taken: a new row is not this turn's end. Only the
     // row that closes a turn, with its usage, answers it, and not one closing the turn of a prompt
     // the baseline already had. With the live terminal already heard, the turn is known to be over.
-    const rows = page.content.filter(isChatRow)
+    const rows = content.filter(isChatRow)
     const recovered = rows.find(
       (message) =>
         !this.turnBaselineIds.has(message.id) &&
@@ -2186,12 +2481,53 @@ class CoreAgentTaskSession implements AgentTaskSession {
       throw new Error("Agent task session could not be opened.")
     }
     await this.ensureTask()
-    if (!this.isClosed()) await this.ensureChannel()
+    if (!this.isClosed()) await this.reopenChannel()
+  }
+
+  // After an idle drop the box may have run turns nobody heard: reread the history and replay
+  // from its end, as `session({ taskId })` does. A failed read is reported and the channel opens
+  // without a replay.
+  private async reopenChannel(): Promise<void> {
+    const turnRunning = this._status === "streaming" || this._status === "cancelled"
+    if (this.historyBehind && !turnRunning && !this.connection && !this.connectionPromise) {
+      // Messages sent together read once, and all wait for the replay point before the channel.
+      this.catchUp ??= this.readHistoryBehind().finally(() => {
+        this.catchUp = null
+      })
+      await this.catchUp
+      if (this.isClosed()) return
+    }
+    await this.ensureChannel()
+  }
+
+  private async readHistoryBehind(): Promise<void> {
+    try {
+      await this.loadHistory(this.historyLimit === undefined ? {} : { limit: this.historyLimit })
+    } catch (error) {
+      if (!this.isClosed()) this.emitError("Failed to reread Agent history", error)
+      return
+    }
+    this.historyBehind = false
+    if (!this.connection && !this.connectionPromise) {
+      this.openingCursor = historyCursorOf(this._history)
+    }
   }
 
   private handleEvent(event: AgentTaskEvent): void {
+    // The box's own mark to this client, out of its log: never an event of the session.
+    if (event.type === "stateSent") {
+      this.boxStateSent()
+      return
+    }
+    // The channel's own redial of a running turn is a new connection too. Not the hello: the
+    // channel hands it over only after asking for the replay, which the box may answer first.
+    if (event.type === "channelReconnecting") this.expectBoxState()
     this.emit("raw", event)
     const payload = asObject(event.payload)
+    const otherBox = this.noteHeard(event, payload)
+    // Counted before any check that skips a line this session already applied: the box's state
+    // after a reopen repeats them.
+    if (event.type === "messageQueued") this.noteReportedQueued(payload)
     if (payload && isSubagentFrame(event)) {
       this.handleSubagentFrame(event, payload)
       return
@@ -2247,6 +2583,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       case "stepStart":
         if (!this.isFinishedTurnFrame(lifecycle)) {
           this.liveQuestion(event, payload?.text, lifecycle?.clientMessageId)
+          if (typeof lifecycle?.turnId === "string") this.runningTurnId = lifecycle.turnId
         }
         // The box announcing a turn is what starts one, with its content clean: whether a message
         // steered or got a turn of its own is the box's call, never this session's timing. A
@@ -2302,6 +2639,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
         ) {
           this.rowsInChannelLog = false
         }
+        if (otherBox) this.endTurnOfGoneBox()
         break
       }
       case "backgroundTasks":
@@ -2353,16 +2691,11 @@ class CoreAgentTaskSession implements AgentTaskSession {
         }
         if (reason === "stop" || reason === "endTurn") {
           this.rememberFinishedTurn(lifecycle)
-          if (this.recoveryUsed) {
+          if (this.heardWithGaps) {
             this.recoveredTerminalReason = reason
             this.recoveredTerminalUsage = usage
             this.recoveredTerminalCompactions = compactions
-            if (!this.recoveryPromise) {
-              const generation = this.recoveryGeneration
-              this.recoveryPromise = this.recoverTurn(generation).finally(() => {
-                this.recoveryPromise = null
-              })
-            }
+            this.readTurnEnd()
           } else {
             this.finishTurn(reason, usage, end)
           }
@@ -2712,6 +3045,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     event: AgentTaskEvent,
     payload: Record<string, unknown> | null,
     kind: "text" | "thinking",
+    parentToolId?: string,
   ): void {
     const itemId = typeof payload?.itemId === "string" ? payload.itemId : undefined
     if (itemId === undefined) return
@@ -2728,6 +3062,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
         at: liveAtOf(event),
         itemId,
         ...(sequence === undefined ? {} : { sequence }),
+        ...parentToolIdOf(parentToolId),
       }),
       (item) => {
         const held = item.lastSequence ?? item.sequence
@@ -2768,7 +3103,11 @@ class CoreAgentTaskSession implements AgentTaskSession {
   // An approval or a question T3 asks mid-turn enters where it came, with the frame's payload as
   // it came, as the Copilot records it (`APPROVAL` and `USER_INPUT_REQUEST` rows). It still
   // reaches the app as a `raw` event, as before.
-  private liveRequest(event: AgentTaskEvent, payload: Record<string, unknown> | null): void {
+  private liveRequest(
+    event: AgentTaskEvent,
+    payload: Record<string, unknown> | null,
+    parentToolId?: string,
+  ): void {
     if (!payload) return
     const kind =
       event.type === "approval"
@@ -2790,6 +3129,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
           at: liveAtOf(event),
           ...(sequence === undefined ? {} : { sequence }),
           ...(itemId === undefined ? {} : { itemId }),
+          ...parentToolIdOf(parentToolId),
         }
         return kind === "notification"
           ? { ...item, kind, ...notificationFieldsOf(payload) }
@@ -2842,9 +3182,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
 
   // A child thread's frames are the subagent's conversation: they open no turn and settle no
   // message. Its text and tools still reach `delta`, `content` and `tool` as they did in 0.2.13,
-  // which knew no subagents, so an app that only bumps the version sees what it saw before. None
-  // enters `history`, which holds the chat's own thread as `thread=root` reads it back: the
-  // subagent's pieces come from `loadSubagent`, and its approvals still reach `raw`.
+  // which knew no subagents, so an app that only bumps the version sees what it saw before.
   private handleSubagentFrame(event: AgentTaskEvent, payload: Record<string, unknown>): void {
     const parentToolId = payload.parentToolId as string
     switch (event.type) {
@@ -2855,6 +3193,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
         const kind = event.type === "thinking" ? "thinking" : "text"
         const identity = { ...itemDeltaOf(payload), ...pieceIdentityOf(event, payload) }
         if (kind === "text") this._content += delta
+        this.liveText(event, payload, kind, parentToolId)
         this.emit("delta", { delta, kind, parentToolId, ...identity })
         this.emit("subagentDelta", { parentToolId, delta, kind, ...identity })
         break
@@ -2865,10 +3204,15 @@ class CoreAgentTaskSession implements AgentTaskSession {
           ...toolEventOf(event, payload, event.type === "toolCall" ? "call" : "result"),
           parentToolId,
         }
+        this.liveTool(tool, event)
         this.emit("tool", tool)
         this.emit("subagentTool", tool)
         break
       }
+      case "approval":
+      case "user_input_request":
+        this.liveRequest(event, payload, parentToolId)
+        break
       case "contextCompacted":
         this.emitCompaction(event, payload, parentToolId)
         break
@@ -2953,7 +3297,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     if (this._status !== "streaming" && this._status !== "cancelled") return
     if (this.cancelTimer) clearTimeout(this.cancelTimer)
     this.cancelTimer = null
-    this.recoveryGeneration += 1
+    this.nextRecoveryGeneration()
     const task = this._task
     if (!task) {
       const error = new Error("Agent turn ended before task metadata was available.")
@@ -2981,7 +3325,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
   private failTurn(error: AgentTaskTurnError): void {
     if (this.cancelTimer) clearTimeout(this.cancelTimer)
     this.cancelTimer = null
-    this.recoveryGeneration += 1
+    this.nextRecoveryGeneration()
     this.activeWaiter?.reject(error)
     this.activeWaiter = undefined
     this.settleSteers((waiter) => waiter.reject(error))
@@ -2989,7 +3333,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
   }
 
   private failLiveChannel(observed: unknown, waiterError: Error): void {
-    this.recoveryGeneration += 1
+    this.nextRecoveryGeneration()
     this.emitError("Agent live channel failed", observed)
     this.activeWaiter?.reject(waiterError)
     this.activeWaiter = undefined
@@ -3094,6 +3438,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       this.openingAwaitsStart = false
       this.endedPollsWithoutRow = 0
       this.turnIds.clear()
+      this.runningTurnId = undefined
       this.turnSequenceHigh = -1
     }
     this._status = status
@@ -3124,6 +3469,10 @@ class CoreAgentTaskSession implements AgentTaskSession {
     event: K,
     payload: AgentTaskSessionEventMap[K],
   ): void {
+    if (this.heldEvents && !passesHold(event, payload)) {
+      this.heldEvents.push(() => this.emit(event, payload))
+      return
+    }
     const listeners = this.listeners.get(event)
     for (const listener of listeners ?? []) {
       try {

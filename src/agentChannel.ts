@@ -335,17 +335,19 @@ async function readSse(
   }
 }
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer)
-        resolve()
-      },
-      { once: true },
-    )
+    // A signal shared by many sleeps (a recovery polls every second) must not keep a listener
+    // per sleep that already ended.
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener("abort", onAbort, { once: true })
   })
 }
 
@@ -424,7 +426,7 @@ function followsTurn(link: DirectLink, event: AgentTaskEvent): boolean {
 }
 
 /** The terminal of a turn whose box went away, as the box writes an interrupted one. */
-function lostTurnFrame(turnId: string | undefined): AgentTaskEvent {
+export function lostTurnFrame(turnId: string | undefined): AgentTaskEvent {
   return {
     type: "stepFinish",
     payload: {
@@ -507,6 +509,14 @@ function withBody(response: AgentFetchResponse, body: unknown): AgentFetchRespon
  * concrete SDK's event source and REST inputs, and a `channelDeclined` event says why: that
  * fallback is never silent.
  */
+/**
+ * The box channel, opened with a replay point: the box sends again what came after it. The
+ * Copilot's stream, which a declined or unreachable box falls back to, takes no replay point.
+ */
+export interface ReplayingConnection extends AgentTaskEventConnection {
+  readonly replays: boolean
+}
+
 export class AgentDirectChannel implements AgentTaskEventSource {
   private readonly links = new Map<string, DirectLink>()
 
@@ -700,7 +710,7 @@ export class AgentDirectChannel implements AgentTaskEventSource {
     observer: AgentTaskEventObserver,
     signal?: AbortSignal,
     historyCursor?: AgentHistoryCursor,
-  ): Promise<AgentTaskEventConnection> {
+  ): Promise<ReplayingConnection> {
     const link: DirectLink = { wire: null, inTurn: false, turnId: undefined, admissions: [] }
     let box = boxAddress(channel.wsUrl)
     let thread: string | undefined
@@ -830,6 +840,7 @@ export class AgentDirectChannel implements AgentTaskEventSource {
     }
     this.links.set(taskId, link)
     return {
+      replays: historyFrom !== undefined,
       close: () => {
         signal?.removeEventListener("abort", onAbort)
         abort.abort()

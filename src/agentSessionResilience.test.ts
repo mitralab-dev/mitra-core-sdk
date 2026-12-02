@@ -95,10 +95,19 @@ class FakeEventSource implements AgentTaskEventSource {
     this.online()
   }
 
-  async open(_taskId: string, observer: AgentTaskEventObserver) {
+  readonly cursors: unknown[] = []
+
+  async open(
+    _taskId: string,
+    observer: AgentTaskEventObserver,
+    _signal?: AbortSignal,
+    _transport?: unknown,
+    historyCursor?: unknown,
+  ) {
     const offline = this.offline
     if (offline) await offline
     this.observers.push(observer)
+    this.cursors.push(historyCursor)
     let open = true
     return {
       close: () => {
@@ -241,11 +250,10 @@ describe("Crew 2: reopening a failed session", () => {
     const session = manager(tasks, source).session({ taskId: "task-1" })
     await vi.waitFor(() => expect(session.status).toBe("idle"))
     const first = session.sendAndWait("first")
-    const rejection = expect(first).rejects.toThrow("disconnected after one recovery")
+    const rejection = expect(first).rejects.toThrow("box is gone")
     await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    vi.spyOn(source, "open").mockRejectedValueOnce(new Error("box is gone"))
     source.disconnect(new Error("network"))
-    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
-    source.disconnect(new Error("network again"))
     await rejection
     expect(session.status).toBe("error")
     const closedBefore = source.closed
@@ -256,6 +264,656 @@ describe("Crew 2: reopening a failed session", () => {
 
     expect(source.closed).toBe(closedBefore)
     await expect(second).resolves.toMatchObject({ reason: "endTurn" })
+  })
+})
+
+describe("Crew 5: a send after the channel dropped with the chat idle", () => {
+  it("leaves the channel closed, then reads what ran meanwhile before sending", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const loaded = vi.fn()
+    session.on("historyLoaded", loaded)
+
+    // The box retires the idle channel, and a turn runs without this screen (another tab).
+    source.disconnect(new Error("idle retire"))
+    rows.push(row("u2", "USER"), row("a2", "AGENT"))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(source.observers).toHaveLength(1)
+
+    session.send("next")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+
+    expect(source.observers).toHaveLength(2)
+    expect(session.history.map((item) => item.id)).toEqual(["u1", "a1", "u2", "a2"])
+    expect(loaded).toHaveBeenCalledOnce()
+  })
+
+  it("follows the turn the box still runs and sends the message into it", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const turnStarts = vi.fn()
+    session.on("turnStart", turnStarts)
+    source.disconnect(new Error("idle retire"))
+    // Another tab started a turn; the box replays it when the channel opens.
+    rows.push(row("u2", "USER"))
+    const open = source.open.bind(source)
+    vi.spyOn(source, "open").mockImplementationOnce(async (...args) => {
+      const connection = await open(...args)
+      args[1].onEvent({
+        type: "stepStart",
+        payload: { lifecycle: { turnId: "turn-2" } },
+        timestamp: 1,
+      })
+      return connection
+    })
+
+    session.send("next")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+
+    expect(session.status).toBe("streaming")
+    expect(turnStarts).toHaveBeenCalledOnce()
+    expect(session.history.map((item) => item.id)).toEqual(["u1", "a1", "u2"])
+    expect(tasks.sendInput.mock.calls[0]?.[1]).toMatchObject({ type: "message", content: "next" })
+  })
+
+  it("reports a failed reread and still sends", async () => {
+    const tasks = createTasks({ listMessages: copilotMessages([row("u1", "USER")]) })
+    const source = new FakeEventSource()
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const errors = vi.fn()
+    session.on("error", errors)
+    source.disconnect(new Error("idle retire"))
+    tasks.listMessages.mockRejectedValueOnce(new TypeError("Failed to fetch"))
+
+    session.send("next")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+
+    expect(source.observers).toHaveLength(2)
+    expect(errors).toHaveBeenCalledWith(
+      expect.objectContaining({ error: expect.stringContaining("Failed to reread") }),
+    )
+  })
+
+  it("asks the reopened channel for the replay from where the reread history ends", async () => {
+    const rows = [
+      row("u1", "USER", "TEXT", { sequence: 1 }),
+      row("a1", "AGENT", "TEXT", { sequence: 2 }),
+    ]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    source.disconnect(new Error("idle retire"))
+    rows.push(
+      row("u2", "USER", "TEXT", { sequence: 3 }),
+      row("a2", "AGENT", "TEXT", { sequence: 7 }),
+    )
+
+    session.send("next")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+
+    expect(source.cursors).toEqual([{ sequence: 2 }, { sequence: 7 }])
+  })
+
+  it("rereads once for messages sent together", async () => {
+    const tasks = createTasks({ listMessages: copilotMessages([row("u1", "USER")]) })
+    const source = new FakeEventSource()
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    source.disconnect(new Error("idle retire"))
+    const readsBefore = tasks.listMessages.mock.calls.length
+
+    session.send("one")
+    session.send("two")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledTimes(2))
+
+    // The reread, and the turn's own baseline read.
+    expect(tasks.listMessages.mock.calls.length - readsBefore).toBe(2)
+    expect(source.observers).toHaveLength(2)
+  })
+})
+
+describe("Crew 5: a drop while a turn runs", () => {
+  // The box keeps every frame in its log and replays, on an open that asks for it, the frames
+  // after the cursor; an open that asks for nothing goes on from now, as a box does. With
+  // `replays` false the open is the Copilot's stream a declined box falls back to: no replay, and
+  // no `stateSent` closing the box's state.
+  function box(source: FakeEventSource, replays = true) {
+    const log: AgentTaskEvent[] = []
+    let connected = true
+    // Taken out of T3's queue with no line in the log, as the box's state after a reopen shows.
+    const unlogged = new Set<string>()
+    let afterState: (() => void) | undefined
+    const stillQueued = () => {
+      const queued = new Map<string, AgentTaskEvent>()
+      for (const frame of log) {
+        const payload = frame.payload as Record<string, unknown>
+        const lifecycle = payload.lifecycle as Record<string, unknown> | undefined
+        const id = payload.clientMessageId ?? lifecycle?.clientMessageId
+        if (typeof id !== "string") continue
+        const inQueue =
+          frame.type === "messageQueued" &&
+          typeof payload.position === "number" &&
+          payload.cancelled !== true
+        if (inQueue) queued.set(id, frame)
+        else if (["messageQueued", "stepStart", "steer"].includes(frame.type)) queued.delete(id)
+      }
+      for (const id of unlogged) queued.delete(id)
+      return [...queued.values()]
+    }
+    const open = source.open.bind(source)
+    vi.spyOn(source, "open").mockImplementation(async (...args) => {
+      const connection = await open(...args)
+      connected = true
+      const cursor = replays ? (args[4] as { sequence: number } | undefined) : undefined
+      if (cursor) {
+        for (const frame of log) {
+          if ((frame.sequence ?? 0) > cursor.sequence) args[1].onEvent(frame)
+        }
+      }
+      if (!replays) return connection
+      // After the replay the box sends its queue again, each line as it last said it.
+      for (const frame of stillQueued()) args[1].onEvent(frame)
+      args[1].onEvent({ type: "stateSent", payload: {}, timestamp: 1 })
+      afterState?.()
+      afterState = undefined
+      return { ...connection, replays: cursor !== undefined }
+    })
+    return {
+      leaveQueueUnlogged(id: string): void {
+        unlogged.add(id)
+      },
+      // Frames the box sends past its state before the reopen resolves.
+      onNextState(write: () => void): void {
+        afterState = write
+      },
+      write(type: string, payload: Record<string, unknown>): void {
+        const frame = { type, payload, timestamp: 1, sequence: log.length + 1 }
+        log.push(frame)
+        if (connected) source.emit(frame)
+      },
+      drop(error: Error): void {
+        connected = false
+        source.disconnect(error)
+      },
+    }
+  }
+  const turn = { lifecycle: { turnId: "turn-1" } }
+  const queuedLine = (id: string, position: number) => ({
+    position,
+    text: id,
+    clientMessageId: id,
+    lifecycle: { turnId: `turn-${id}`, clientMessageId: id },
+  })
+  const closingRow = (text: string) =>
+    row("a2", "AGENT", "TEXT", { content: text, usage: { inputTokens: 1, outputTokens: 1 } })
+
+  it("reopens with the replay from the newest frame heard: no delta lost or repeated", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const deltas: string[] = []
+    session.on("delta", ({ delta }) => deltas.push(delta))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hello ", ...turn })
+    live.drop(new Error("close 4409"))
+    // Written while the channel is down: only the replay brings it.
+    live.write("textDelta", { text: "brave ", ...turn })
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    live.write("textDelta", { text: "world", ...turn })
+    rows.push(row("u2", "USER"), closingRow("Hello brave world"))
+    live.write("stepFinish", { reason: "stop", ...turn })
+
+    await expect(result).resolves.toMatchObject({ content: "Hello brave world", reason: "stop" })
+    expect(source.cursors.at(-1)).toEqual({ sequence: 2 })
+    expect(deltas).toEqual(["Hello ", "brave ", "world"])
+  })
+
+  it("reads the history once, not every second, once the channel is back with the replay", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    session.send("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hello", ...turn })
+    // The turn's baseline read lands right after the send.
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const readsBeforeDrop = tasks.listMessages.mock.calls.length
+    live.drop(new Error("close 4409"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    await new Promise((resolve) => setTimeout(resolve, 2_500))
+
+    expect(tasks.listMessages.mock.calls.length - readsBeforeDrop).toBe(1)
+    expect(session.status).toBe("streaming")
+    await session.close()
+  })
+
+  it("ends a turn stopped while the reconnect waits with the replayed interrupted terminal", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const errors = vi.fn()
+    session.on("error", errors)
+
+    const result = session.sendAndWait("long task")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Running", ...turn })
+    live.drop(new Error("close 4409"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    // The reopened channel is the session's once its open settles.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    // A second drop in a row waits 1 s before reopening; the stop goes out meanwhile.
+    live.drop(new Error("close 4409"))
+    await session.cancel()
+    expect(session.status).toBe("cancelled")
+    // A stopped turn writes no closing row: only the terminal ends it.
+    rows.push(row("u2", "USER"))
+    live.write("stepFinish", {
+      reason: "interrupted",
+      lifecycle: { turnId: "turn-1", terminal: true, interruptTerminal: true },
+    })
+
+    await expect(result).resolves.toMatchObject({ content: "Running", reason: "interrupted" })
+    expect(source.observers).toHaveLength(3)
+    expect(errors).not.toHaveBeenCalled()
+  })
+
+  it("asks for the replay when a message sent while the reconnect waits reopens the channel", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    session.send("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hello", ...turn })
+    live.drop(new Error("close 4409"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    // The second drop in a row waits 1 s; the message goes out before that.
+    live.drop(new Error("close 4409"))
+    session.send("more")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledTimes(2))
+
+    expect(source.cursors.at(-1)).toEqual({ sequence: 2 })
+    await session.close()
+  })
+
+  it("ends as interrupted a turn whose box is gone when the channel comes back", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    const result = session.sendAndWait("long task")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Running", ...turn })
+    live.drop(new Error("close 4409"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    // A new box behind the chat: its log is short of every frame heard.
+    source.emit({ type: "hello", payload: { threadId: "thread-2", lastSequence: 0 }, timestamp: 1 })
+
+    await expect(result).resolves.toMatchObject({ content: "Running", reason: "interrupted" })
+    expect(session.status).toBe("idle")
+  })
+
+  it("keeps a stop waiting while the channel is down past the safety timeout, and ends it with the replayed terminal", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    vi.useFakeTimers()
+    const errors = vi.fn()
+    session.on("error", errors)
+
+    const result = session.sendAndWait("long task")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Running", ...turn })
+    // The network stays down longer than the stop's 10 s safety timeout.
+    source.goOffline()
+    live.drop(new Error("network"))
+    await session.cancel()
+    rows.push(row("u2", "USER"))
+    live.write("stepFinish", {
+      reason: "interrupted",
+      lifecycle: { turnId: "turn-1", terminal: true, interruptTerminal: true },
+    })
+    await vi.advanceTimersByTimeAsync(25_000)
+    expect(session.status).toBe("cancelled")
+
+    source.goOnline()
+    await expect(result).resolves.toMatchObject({ content: "Running", reason: "interrupted" })
+    expect(errors).not.toHaveBeenCalled()
+  })
+
+  it("ends the running turn, not a queued message's, when the box is gone", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    const result = session.sendAndWait("long task")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Running", ...turn })
+    // Another client queued a message: its frame names the turn it will get.
+    live.write("messageQueued", {
+      text: "next",
+      position: 1,
+      lifecycle: { turnId: "turn-2", clientMessageId: "queued-1" },
+    })
+    expect(session.queue.map((item) => item.id)).toEqual(["queued-1"])
+    live.drop(new Error("close 4409"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    source.emit({ type: "hello", payload: { threadId: "thread-2", lastSequence: 0 }, timestamp: 1 })
+
+    await expect(result).resolves.toMatchObject({ content: "Running", reason: "interrupted" })
+    expect(session.queue.map((item) => item.id)).toEqual(["queued-1"])
+  })
+
+  it("ends a turn followed through the replay with what was heard, past a late row of the turn before", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hello ", ...turn })
+    live.drop(new Error("close 4409"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    // The closing row of the turn before lands only now, and this turn's row not yet (dev,
+    // 2026-12-01: the turn ended with the text of the one before).
+    rows.push(row("late", "AGENT", "TEXT", { usage: { inputTokens: 1, outputTokens: 1 } }))
+    live.write("textDelta", { text: "world", ...turn })
+    live.write("stepFinish", { reason: "stop", ...turn })
+
+    await expect(result).resolves.toMatchObject({ content: "Hello world", reason: "stop" })
+  })
+
+  it("ends from the history a turn that ended during the drop when the reopen has no replay", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source, false)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hel", ...turn })
+    live.drop(new Error("close 4409"))
+    // The turn ends while the channel is down, and the reopen takes no cursor.
+    live.write("textDelta", { text: "lo", ...turn })
+    live.write("stepFinish", { reason: "stop", ...turn })
+    rows.push(row("u2", "USER"), closingRow("Hello"))
+
+    await expect(result).resolves.toMatchObject({ content: "Hello" })
+    expect(session.status).toBe("idle")
+  })
+
+  it("ends with what was heard a turn whose replay ends it before the reopen resolves", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hello ", ...turn })
+    // The rest and the end come in the replay, read before the open resolves (HTTP), and the
+    // history has only a late row of the turn before.
+    source.goOffline()
+    live.drop(new Error("network"))
+    live.write("textDelta", { text: "world", ...turn })
+    live.write("stepFinish", { reason: "stop", ...turn })
+    rows.push(row("late", "AGENT", "TEXT", { usage: { inputTokens: 1, outputTokens: 1 } }))
+    source.goOnline()
+
+    await expect(result).resolves.toMatchObject({ content: "Hello world", reason: "stop" })
+  })
+
+  it("keeps apart two turns a replay brings together before the reopen resolves", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const turnEnds: string[] = []
+    session.on("turnEnd", ({ content }) => turnEnds.push(content))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hello ", ...turn })
+    source.goOffline()
+    live.drop(new Error("network"))
+    // In one replay: the end of this turn and the start of the next one, another client's.
+    const next = { lifecycle: { turnId: "turn-2" } }
+    live.write("textDelta", { text: "world", ...turn })
+    live.write("stepFinish", { reason: "stop", ...turn })
+    live.write("stepStart", next)
+    live.write("textDelta", { text: "Next", ...next })
+    source.goOnline()
+
+    await expect(result).resolves.toMatchObject({ content: "Hello world", reason: "stop" })
+    await vi.waitFor(() => expect(session.content).toBe("Next"))
+    expect(session.status).toBe("streaming")
+    expect(turnEnds).toEqual(["Hello world"])
+  })
+
+  it("reconnects again when the reopened stream ends before its open resolves", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Hello ", ...turn })
+    // The next open replays and its stream ends before the open resolves, as HTTP can.
+    const open = source.open.bind(source)
+    vi.spyOn(source, "open").mockImplementationOnce(async (...args) => {
+      const connection = await open(...args)
+      args[1].onDisconnect(new Error("stream ended"))
+      return connection
+    })
+    live.drop(new Error("close 4409"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(3), { timeout: 3_000 })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    live.write("textDelta", { text: "world", ...turn })
+    live.write("stepFinish", { reason: "stop", ...turn })
+
+    await expect(result).resolves.toMatchObject({ content: "Hello world", reason: "stop" })
+  })
+
+  it("reconnects for the next turn when the stream drops while the replay ends one and starts another", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const turnEnds: string[] = []
+    session.on("turnEnd", ({ content }) => turnEnds.push(content))
+
+    const result = session.sendAndWait("long task")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("textDelta", { text: "Running", ...turn })
+    const open = source.open.bind(source)
+    vi.spyOn(source, "open").mockImplementationOnce(async (...args) => {
+      const connection = await open(...args)
+      args[1].onDisconnect(new Error("stream ended"))
+      return connection
+    })
+    source.goOffline()
+    live.drop(new Error("network"))
+    // The replay stops this turn and starts the next, and the stream drops before the open
+    // resolves.
+    const next = { lifecycle: { turnId: "turn-2" } }
+    live.write("stepFinish", {
+      reason: "interrupted",
+      lifecycle: { turnId: "turn-1", terminal: true, interruptTerminal: true },
+    })
+    live.write("stepStart", next)
+    live.write("textDelta", { text: "Next ", ...next })
+    source.goOnline()
+
+    await expect(result).resolves.toMatchObject({ content: "Running", reason: "interrupted" })
+    await vi.waitFor(() => expect(source.observers).toHaveLength(3))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    live.write("textDelta", { text: "turn", ...next })
+    live.write("stepFinish", { reason: "stop", ...next })
+
+    await vi.waitFor(() => expect(turnEnds).toEqual(["Running", "Next turn"]))
+    expect(session.status).toBe("idle")
+  })
+
+  it("drops at the box's state, in the middle of the frames a reopen holds, what left the queue while deaf", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const deltas: string[] = []
+    session.on("delta", ({ delta }) => deltas.push(delta))
+
+    const result = session.sendAndWait("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.write("messageQueued", queuedLine("q-1", 1))
+    live.write("messageQueued", queuedLine("q-2", 2))
+    expect(session.queue.map((item) => item.id)).toEqual(["q-1", "q-2"])
+    const changes: string[][] = []
+    session.on("queueChange", ({ queue }) => changes.push(queue.map((item) => item.id)))
+    live.drop(new Error("close 4409"))
+    live.leaveQueueUnlogged("q-1")
+    // Held with the replay until the reopen says it replays, after the box's state.
+    live.onNextState(() => live.write("textDelta", { text: "Back", ...turn }))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    await vi.waitFor(() => expect(deltas).toEqual(["Back"]))
+
+    expect(session.queue.map((item) => item.id)).toEqual(["q-2"])
+    expect(changes).toEqual([["q-2"]])
+    rows.push(row("u2", "USER"), closingRow("Back"))
+    live.write("stepFinish", { reason: "stop", ...turn })
+    await expect(result).resolves.toMatchObject({ content: "Back", reason: "stop" })
+  })
+
+  it("drops at the box's state what left the queue while the channel redialed the running turn", async () => {
+    const tasks = createTasks()
+    const source = new FakeEventSource()
+    box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const frame = (type: string, payload: Record<string, unknown>, sequence?: number) =>
+      source.emit({ type, payload, timestamp: 1, ...(sequence ? { sequence } : {}) })
+
+    session.send("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    frame("stepStart", turn, 1)
+    frame("messageQueued", queuedLine("q-1", 1), 2)
+    frame("messageQueued", queuedLine("q-2", 2), 3)
+    const changes: string[][] = []
+    session.on("queueChange", ({ queue }) => changes.push(queue.map((item) => item.id)))
+    // The channel's own redial, on the same connection for the session: q-1 ran meanwhile.
+    frame("channelReconnecting", { attempt: 1, maxAttempts: 5, reason: "closed" })
+    frame("hello", { threadId: "thread-1", lastSequence: 5 })
+    frame("messageQueued", queuedLine("q-2", 1), 3)
+    expect(changes).toEqual([])
+    frame("stateSent", {})
+    frame("channelConnected", { attempt: 1 })
+
+    expect(session.queue.map((item) => item.id)).toEqual(["q-2"])
+    expect(changes).toEqual([["q-2"]])
+    expect(session.status).toBe("streaming")
+  })
+
+  it("goes through the turn a replay opens and closes while it opens, then idle, with the box's queue", async () => {
+    const rows = [
+      row("u1", "USER", "TEXT", { sequence: 1 }),
+      row("a1", "AGENT", "TEXT", { sequence: 2 }),
+    ]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    // Logged before this session opens: the history holds up to sequence 2.
+    live.write("backgroundTasks", { tasks: [] })
+    live.write("backgroundTasks", { tasks: [] })
+    live.write("stepStart", turn)
+    live.write("messageQueued", queuedLine("q-1", 1))
+    live.write("textDelta", { text: "Done", ...turn })
+    live.write("stepFinish", { reason: "stop", ...turn })
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    const events: string[] = []
+    const queue = () => session.queue.map((item) => item.id).join(",")
+    session.on("statusChange", ({ status }) => events.push(`${status}:${queue()}`))
+    session.on("turnStart", () => events.push(`turnStart:${queue()}`))
+    session.on("delta", ({ delta }) => events.push(`delta:${delta}`))
+    session.on("turnEnd", ({ reason }) => events.push(`turnEnd:${reason}`))
+    session.on("queueChange", () => events.push(`queueChange:${queue()}`))
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    // The replay ends the turn before the box's state is sent: its events go out in their order
+    // once the state is in, so the queue is already there at `streaming`.
+    expect(events).toEqual([
+      "streaming:q-1",
+      "turnStart:q-1",
+      "queueChange:q-1",
+      "delta:Done",
+      "turnEnd:stop",
+      "idle:q-1",
+    ])
+    expect(session.queue.map((item) => item.id)).toEqual(["q-1"])
+    expect(source.cursors).toEqual([{ sequence: 2 }])
   })
 })
 
@@ -393,38 +1051,71 @@ describe("Crew 3b: a message held before the session", () => {
   })
 })
 
-describe("Crew 4: the chat's history without the subagent's rows", () => {
-  // The Copilot with mitra-copilot's `thread=root` and `parentToolId`: each counts and pages only
-  // the rows of its thread. `copilotMessages` is the Copilot before it, which ignores both.
+describe("Crew 4: the chat's history with the subagent's rows, counting only the chat's", () => {
+  // The Copilot with mitra-copilot's `count=root`, `thread=root` and `parentToolId`. With
+  // `count=root`, `size` counts only the chat's rows, and the page is every row from the oldest of
+  // them to the newest. `copilotMessages` is the Copilot before it, which counts every row.
   function threadMessages(rows: AgentMessage[]) {
     return vi.fn(async (id: string, options: AgentMessageListOptions = {}) => {
-      const thread =
-        options.parentToolId !== undefined
-          ? rows.filter((r) => r.parentToolId === options.parentToolId)
-          : options.thread === "root"
-            ? rows.filter((r) => r.parentToolId === undefined)
-            : rows
-      return copilotMessages(thread)(id, options)
+      if (options.parentToolId !== undefined) {
+        return copilotMessages(rows.filter((r) => r.parentToolId === options.parentToolId))(
+          id,
+          options,
+        )
+      }
+      if (options.thread === "root") {
+        return copilotMessages(rows.filter((r) => r.parentToolId === undefined))(id, options)
+      }
+      if (options.count !== "root") return copilotMessages(rows)(id, options)
+      const size = options.size ?? 50
+      const end =
+        options.before === undefined ? rows.length : rows.findIndex((r) => r.id === options.before)
+      const matching = rows.slice(0, end).reverse()
+      const root = matching.filter((r) => r.parentToolId === undefined)
+      const boundary = root.length > size ? matching.indexOf(root[size - 1]!) : matching.length - 1
+      const content = matching.slice(0, boundary + 1)
+      return {
+        content,
+        page: {
+          size,
+          // The page's rows and the chat's before them: never fewer than the rows on the page.
+          totalElements: root.length - Math.min(size, root.length) + content.length,
+          totalPages: Math.ceil(root.length / size),
+          number: 0,
+        },
+      } satisfies Page<AgentMessage>
     })
   }
-  const child = (id: string) => row(id, "AGENT", "SUBAGENT_TEXT", { parentToolId: "tool-1" })
-  const spawn = row("spawn", "AGENT", "TOOL_USE", {
-    content: JSON.stringify({ name: "Task", toolId: "tool-1", input: {} }),
-  })
-  // A turn with a subagent of 50 rows: the newest page of 50 has 47 of them and 3 of the chat.
+  const child = (id: string, toolId = "tool-1") =>
+    row(id, "AGENT", "SUBAGENT_TEXT", { parentToolId: toolId })
+  const spawnOf = (id: string, toolId: string) =>
+    row(id, "AGENT", "TOOL_USE", { content: JSON.stringify({ name: "Task", toolId, input: {} }) })
+  const resultOf = (id: string, toolId: string) =>
+    row(id, "AGENT", "TOOL_USE", {
+      content: JSON.stringify({ name: "Task", toolId, content: "done" }),
+    })
+  const agentRows = (name: string, count: number) =>
+    Array.from({ length: count }, (_, index) => row(`${name}-${index}`, "AGENT"))
+  // The turn of the Crew: a subagent of 50 rows, so the newest 50 rows are 47 of it and 3 of the
+  // chat. With the turn before, the newest 50 rows of the chat start at that turn's message.
   const children = Array.from({ length: 50 }, (_, index) => child(`c${index}`))
-  const rows = [
+  const turn = [
     row("q", "USER"),
-    spawn,
+    spawnOf("spawn", "tool-1"),
     ...children,
-    row("result", "AGENT", "TOOL_USE", {
-      content: JSON.stringify({ name: "Task", toolId: "tool-1", content: "done" }),
-    }),
+    resultOf("result", "tool-1"),
     row("summary", "AGENT"),
     row("end", "AGENT", "TEXT", { usage: { inputTokens: 1, outputTokens: 1 } }),
   ]
+  const rows = [
+    row("t0-q", "USER"),
+    row("t0-0", "AGENT"),
+    row("t1-q", "USER"),
+    ...agentRows("t1", 44),
+    ...turn,
+  ]
   const ids = (items: readonly { id: string }[]) => items.map((item) => item.id)
-  const chat = ["q", "spawn", "result", "summary", "end"]
+  const newestChat = ids(rows.slice(2))
 
   async function open(listMessages: AgentTasksModule["listMessages"]) {
     const tasks = createTasks({ listMessages })
@@ -434,39 +1125,82 @@ describe("Crew 4: the chat's history without the subagent's rows", () => {
     return { session, source, tasks }
   }
 
-  it("opens a chat whose newest page is 47 subagent rows of 50 with the person's message", async () => {
+  it("opens with 50 rows of the chat and the subagent's rows among them, when 47 of the newest 50 rows are the subagent's", async () => {
     const { session, tasks } = await open(threadMessages(rows))
 
-    expect(tasks.listMessages).toHaveBeenCalledWith(
-      "task-1",
-      expect.objectContaining({ thread: "root", kinds: "all" }),
-    )
-    expect(ids(session.history)).toEqual(chat)
-    expect(session.history[0]).toMatchObject({ kind: "user" })
-    expect(session.hasOlder).toBe(false)
+    expect(tasks.listMessages).toHaveBeenCalledTimes(1)
+    expect(tasks.listMessages).toHaveBeenCalledWith("task-1", {
+      sort: "createdAt,desc",
+      kinds: "all",
+      include: "plan",
+      count: "root",
+    })
+    expect(ids(session.history)).toEqual(newestChat)
+    expect(
+      session.history.filter((item) => item.kind === "tool" || item.parentToolId === undefined),
+    ).toHaveLength(50)
+    expect(session.history.find((item) => item.id === "c0")).toMatchObject({
+      kind: "agent",
+      parentToolId: "tool-1",
+    })
+    expect(session.hasOlder).toBe(true)
   })
 
-  it("gives the same history with a Copilot that ignores thread=root", async () => {
+  it("reopens the task with the same history", async () => {
+    const listMessages = threadMessages(rows)
+    const { session } = await open(listMessages)
+    const first = session.history
+    session.close()
+
+    const { session: reopened } = await open(listMessages)
+
+    expect(reopened).not.toBe(session)
+    expect(reopened.history).toEqual(first)
+    expect(ids(reopened.history)).toEqual(newestChat)
+  })
+
+  it("reads an older page of 50 rows of the chat with the subagent's 47 rows among them", async () => {
+    const older = [
+      row("tA-q", "USER"),
+      spawnOf("tA-spawn", "tool-0"),
+      ...Array.from({ length: 47 }, (_, index) => child(`d${index}`, "tool-0")),
+      resultOf("tA-result", "tool-0"),
+      ...agentRows("tA", 47),
+    ]
+    const thread = [row("tZ-q", "USER"), ...older, row("tB-q", "USER"), ...agentRows("tB", 49)]
+    const { session } = await open(threadMessages(thread))
+    expect(ids(session.history)[0]).toBe("tB-q")
+
+    const added = await session.loadOlder({ limit: 50 })
+
+    expect(ids(added)).toEqual(ids(older))
+    expect(older.filter((item) => item.parentToolId === undefined)).toHaveLength(50)
+    expect(added.find((item) => item.id === "d0")).toMatchObject({ parentToolId: "tool-0" })
+    expect(session.hasOlder).toBe(true)
+  })
+
+  it("counts every row with a Copilot that ignores count=root, as 0.3.11 did", async () => {
     const { session } = await open(copilotMessages(rows))
 
-    expect(ids(session.history)).toEqual(chat)
-    expect(session.hasOlder).toBe(false)
+    // The newest 50 rows, read back to the person's message of their turn.
+    expect(ids(session.history)).toEqual(ids(turn))
+    expect(session.hasOlder).toBe(true)
   })
 
   it("opens at the start of a turn longer than the page, with no subagent", async () => {
-    const turn = (name: string, pieces: number) => [
+    const longTurn = (name: string, pieces: number) => [
       row(`${name}-q`, "USER"),
-      ...Array.from({ length: pieces }, (_, index) => row(`${name}-${index}`, "AGENT")),
+      ...agentRows(name, pieces),
     ]
-    const { session } = await open(copilotMessages([...turn("t1", 3), ...turn("t2", 60)]))
+    const { session } = await open(threadMessages([...longTurn("t1", 3), ...longTurn("t2", 60)]))
 
     expect(ids(session.history)[0]).toBe("t2-q")
     expect(session.history).toHaveLength(61)
     expect(session.hasOlder).toBe(true)
   })
 
-  it("keeps the subagent's live pieces out of history, and still emits them", async () => {
-    const { session, source, tasks } = await open(copilotMessages(rows))
+  it("puts the subagent's live pieces in history under its tool call, and still emits them", async () => {
+    const { session, source } = await open(threadMessages(rows))
     const subagentDelta = vi.fn()
     const subagentTool = vi.fn()
     session.on("subagentDelta", subagentDelta)
@@ -481,13 +1215,13 @@ describe("Crew 4: the chat's history without the subagent's rows", () => {
 
     expect(subagentDelta).toHaveBeenCalledTimes(2)
     expect(subagentTool).toHaveBeenCalledWith(expect.objectContaining({ toolId: "ct-1" }))
-    expect(ids(session.history)).toEqual(chat)
-
-    // A reload with the subagent's rows on the page reads no page back to place them.
-    const reads = tasks.listMessages.mock.calls.length
-    await session.loadHistory()
-    expect(tasks.listMessages.mock.calls.length - reads).toBe(1)
-    expect(ids(session.history)).toEqual(chat)
+    expect(ids(session.history).slice(0, newestChat.length)).toEqual(newestChat)
+    expect(session.history.slice(newestChat.length)).toMatchObject([
+      { kind: "agent", text: "more", itemId: "c-live", parentToolId: "tool-1" },
+      { kind: "reasoning", text: "hmm", itemId: "r-live", parentToolId: "tool-1" },
+      { kind: "tool", tool: { toolId: "ct-1", parentToolId: "tool-1" } },
+      { kind: "approval", itemId: "ap-1", parentToolId: "tool-1" },
+    ])
   })
 
   it("reads a subagent's pieces in order, page by page", async () => {
@@ -513,39 +1247,33 @@ describe("Crew 4: the chat's history without the subagent's rows", () => {
     expect(oldest.hasOlder).toBe(false)
   })
 
-  it("goes on past older pages that held only subagent rows, from a Copilot that ignores thread=root", async () => {
-    // Gandalf on #162: the next page was read before the oldest row kept, so a read whose rows
-    // were all a subagent's left the cursor in place and every loadOlder read the same rows.
-    const olderChild = (id: string) => row(id, "AGENT", "SUBAGENT_TEXT", { parentToolId: "tool-0" })
-    const olderSpawn = row("t1-spawn", "AGENT", "TOOL_USE", {
-      content: JSON.stringify({ name: "Task", toolId: "tool-0", input: {} }),
-    })
-    const newest = [
-      row("q2", "USER"),
-      ...Array.from({ length: 49 }, (_, index) => row(`a${index}`, "AGENT")),
-    ]
+  it("goes on from the oldest row read, past older pages that held only subagent rows", async () => {
+    // Gandalf on #162: every loadOlder reads before the oldest row it brought, or a page of only a
+    // subagent's rows reads the same rows again.
+    const olderChildren = Array.from({ length: 30 }, (_, index) => child(`d${index}`, "tool-0"))
     const thread = [
       row("t1-q", "USER"),
-      olderSpawn,
-      ...Array.from({ length: 30 }, (_, index) => olderChild(`d${index}`)),
-      ...newest,
+      spawnOf("t1-spawn", "tool-0"),
+      ...olderChildren,
+      row("q2", "USER"),
+      ...agentRows("a", 49),
     ]
     const { session } = await open(copilotMessages(thread))
     expect(ids(session.history)[0]).toBe("q2")
 
     // Before q2: 2 rows, then 10 reads of 2 back, all of the older subagent.
     const first = await session.loadOlder({ limit: 2 })
-    expect(first).toEqual([])
+    expect(ids(first)).toEqual(ids(olderChildren.slice(8)))
     expect(session.hasOlder).toBe(true)
 
     const second = await session.loadOlder({ limit: 2 })
-    expect(ids(second)).toEqual(["t1-q", "t1-spawn"])
-    expect(ids(session.history).slice(0, 3)).toEqual(["t1-q", "t1-spawn", "q2"])
+    expect(ids(second)).toEqual(["t1-q", "t1-spawn", ...ids(olderChildren.slice(0, 8))])
+    expect(ids(session.history)).toEqual(ids(thread))
     expect(session.hasOlder).toBe(false)
   })
 
   it("keeps only the subagent's pieces from a Copilot that ignores parentToolId", async () => {
-    const { session } = await open(copilotMessages(rows))
+    const { session } = await open(copilotMessages(turn))
 
     const newest = await session.loadSubagent("tool-1", { limit: 20 })
 

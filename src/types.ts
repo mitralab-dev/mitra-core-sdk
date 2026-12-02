@@ -590,6 +590,12 @@ export interface AgentMessageListOptions extends PageOptions {
    */
   thread?: "root"
   /**
+   * `root` makes `size` count only the chat's own rows, and the page brings every row (the
+   * subagents' too) from the oldest of them to the newest. A Copilot without it ignores it and
+   * counts every row.
+   */
+  count?: "root"
+  /**
    * The `toolId` of the tool call that spawned a subagent: only that subagent's rows. A Copilot
    * without it ignores it and answers every thread.
    */

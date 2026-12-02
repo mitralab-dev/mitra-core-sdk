@@ -904,26 +904,283 @@ describe("Agent task session", () => {
       content: "complete persisted answer",
       reason: "endTurn",
     })
-    // The history the recovery loaded keeps every piece of the chat, not only the answer's rows;
-    // the subagent's are `loadSubagent`'s.
+    // The history the recovery loaded keeps every piece, not only the answer's rows.
     expect(session.history.map((item) => item.kind)).toEqual([
       "agent",
+      "agent",
+      "tool",
       "agent",
       "reasoning",
       "approval",
     ])
   })
 
-  it("rejects without hanging when the recovered channel disconnects again", async () => {
-    const tasks = createTasks()
-    const source = new FakeEventSource()
-    const { session } = createSession(tasks, source)
-    const result = session.sendAndWait("drop twice", { timeoutMs: 2_000 })
-    const rejection = expect(result).rejects.toThrow("disconnected after one recovery")
+  it("reconnects on every drop of a running turn and finishes it with the whole answer", async () => {
+    vi.useFakeTimers()
+    try {
+      const tasks = createTasks()
+      const source = new FakeEventSource()
+      const { session } = createSession(tasks, source)
+      const errors = vi.fn()
+      session.on("error", errors)
+      const result = session.sendAndWait("drop often")
+      await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+
+      source.disconnect(new Error("first"), 0)
+      await vi.waitFor(() => expect(source.taskIds).toHaveLength(2))
+      source.emit(event("textDelta", { text: "part 1" }), 1)
+      // Drops in a row wait 1 s, then 2 s, before the channel opens again.
+      source.disconnect(new Error("second"), 1)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(source.taskIds).toHaveLength(2)
+      await vi.waitFor(() => expect(source.taskIds).toHaveLength(3))
+      source.emit(event("textDelta", { text: " part 2" }), 2)
+      source.disconnect(new Error("third"), 2)
+      await vi.advanceTimersByTimeAsync(1_500)
+      expect(source.taskIds).toHaveLength(3)
+      await vi.advanceTimersByTimeAsync(500)
+      await vi.waitFor(() => expect(source.taskIds).toHaveLength(4))
+      expect(session.status).toBe("streaming")
+
+      tasks.listMessages.mockResolvedValue(page([closing("final", "part 1 part 2 part 3")]))
+      source.emit(event("stepFinish", { reason: "endTurn" }), 3)
+      await vi.advanceTimersByTimeAsync(2_000)
+
+      await expect(result).resolves.toMatchObject({
+        content: "part 1 part 2 part 3",
+        reason: "endTurn",
+      })
+      expect(errors).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("keeps the turn when a superseded recovery's history read fails", async () => {
+    vi.useFakeTimers()
+    try {
+      const tasks = createTasks()
+      let failRead!: (error: Error) => void
+      tasks.listMessages
+        .mockResolvedValueOnce(page([]))
+        .mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              failRead = reject
+            }),
+        )
+        .mockResolvedValue(page([closing("final", "whole answer")]))
+      const source = new FakeEventSource()
+      const { session } = createSession(tasks, source)
+      const errors = vi.fn()
+      session.on("error", errors)
+      const result = session.sendAndWait("race")
+      await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+
+      // Recovery A reads the history, the channel drops again and recovery B takes over.
+      source.disconnect(new Error("first"), 0)
+      await vi.waitFor(() => expect(tasks.listMessages).toHaveBeenCalledTimes(2))
+      source.disconnect(new Error("second"), 1)
+      failRead(new Error("read of a superseded recovery"))
+      await vi.advanceTimersByTimeAsync(1_000)
+      await vi.waitFor(() => expect(source.taskIds).toHaveLength(3))
+      await vi.advanceTimersByTimeAsync(1_000)
+
+      await expect(result).resolves.toMatchObject({ content: "whole answer" })
+      expect(errors).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("does not reopen the channel of a session closed during the reconnect wait", async () => {
+    vi.useFakeTimers()
+    try {
+      const tasks = createTasks()
+      const source = new FakeEventSource()
+      const { session } = createSession(tasks, source)
+      const result = session.sendAndWait("close while waiting")
+      const rejection = expect(result).rejects.toThrow("closed")
+      await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+      source.disconnect(new Error("first"), 0)
+      await vi.waitFor(() => expect(source.taskIds).toHaveLength(2))
+      source.disconnect(new Error("second"), 1)
+
+      session.close()
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(5_000)
+
+      expect(source.taskIds).toHaveLength(2)
+      await rejection
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("reconnects at once after a channel that held 30 s", async () => {
+    vi.useFakeTimers()
+    try {
+      const tasks = createTasks()
+      const source = new FakeEventSource()
+      const { session } = createSession(tasks, source)
+      void session.sendAndWait("long turn").catch(() => undefined)
+      await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+      source.disconnect(new Error("first"), 0)
+      await vi.waitFor(() => expect(source.taskIds).toHaveLength(2))
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      source.disconnect(new Error("after a while"), 1)
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(source.taskIds).toHaveLength(3)
+      session.close()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("reads the history again when a read fails during the recovery, and ends the turn", async () => {
+    vi.useFakeTimers()
+    try {
+      const tasks = createTasks()
+      tasks.listMessages
+        .mockResolvedValueOnce(page([]))
+        .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+        .mockResolvedValue(page([closing("final", "whole answer")]))
+      const source = new FakeEventSource()
+      const { session } = createSession(tasks, source)
+      const errors = vi.fn()
+      session.on("error", errors)
+      const result = session.sendAndWait("flaky read")
+      await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+
+      source.disconnect(new Error("network"), 0)
+      await vi.waitFor(() => expect(tasks.listMessages).toHaveBeenCalledTimes(2))
+      await vi.advanceTimersByTimeAsync(1_000)
+
+      await expect(result).resolves.toMatchObject({ content: "whole answer" })
+      expect(errors).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("fails the turn after 30 s of history reads failing in a row during the recovery", async () => {
+    vi.useFakeTimers()
+    try {
+      const tasks = createTasks()
+      const unauthorized = new Error("401 history")
+      tasks.listMessages.mockResolvedValueOnce(page([])).mockRejectedValue(unauthorized)
+      const source = new FakeEventSource()
+      const { session } = createSession(tasks, source)
+      const result = session.sendAndWait("history gone")
+      const rejection = expect(result).rejects.toThrow("401 history")
+      await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+      source.disconnect(new Error("network"), 0)
+      await vi.waitFor(() => expect(tasks.listMessages).toHaveBeenCalledTimes(2))
+
+      // 20 failures, one read that succeeds, and the count starts over: 30 more fail the turn.
+      await vi.advanceTimersByTimeAsync(19_000)
+      tasks.listMessages.mockResolvedValueOnce(page([]))
+      await vi.advanceTimersByTimeAsync(29_000)
+      expect(session.status).toBe("streaming")
+
+      await vi.advanceTimersByTimeAsync(2_000)
+      await rejection
+      expect(session.status).toBe("error")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  // Two drops in a row: the second recovery waits 1 s before it reopens the channel.
+  async function dropTwice(
+    tasks: ReturnType<typeof createTasks>,
+    source: FakeEventSource,
+  ): Promise<void> {
     await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
     source.disconnect(new Error("first"), 0)
     await vi.waitFor(() => expect(source.taskIds).toHaveLength(2))
     source.disconnect(new Error("second"), 1)
+  }
+
+  it("ends a turn stopped during the reconnect wait as interrupted", async () => {
+    vi.useFakeTimers()
+    try {
+      const tasks = createTasks()
+      const source = new FakeEventSource()
+      const { session } = createSession(tasks, source)
+      const result = session.sendAndWait("stop me")
+      await dropTwice(tasks, source)
+
+      await session.cancel()
+      expect(session.status).toBe("cancelled")
+      tasks.listMessages.mockResolvedValue(page([closing("final", "partial answer")]))
+      await vi.advanceTimersByTimeAsync(1_000)
+
+      await expect(result).resolves.toMatchObject({ reason: "interrupted" })
+      expect(source.taskIds).toHaveLength(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("rejects only the steer whose channel cannot open during the reconnect wait", async () => {
+    vi.useFakeTimers()
+    try {
+      const tasks = createTasks()
+      const source = new FakeEventSource()
+      const { session } = createSession(tasks, source)
+      const result = session.sendAndWait("long turn")
+      await dropTwice(tasks, source)
+
+      vi.spyOn(source, "open").mockRejectedValueOnce(new Error("box busy"))
+      const steer = session.sendAndWait("steer")
+      await expect(steer).rejects.toThrow("box busy")
+      expect(session.status).toBe("streaming")
+      expect(tasks.sendInput).toHaveBeenCalledOnce()
+
+      tasks.listMessages.mockResolvedValue(page([closing("final", "whole answer")]))
+      await vi.advanceTimersByTimeAsync(1_000)
+      await expect(result).resolves.toMatchObject({ content: "whole answer" })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("closes the turn on a live end heard during the reconnect wait, without waiting it out", async () => {
+    vi.useFakeTimers()
+    try {
+      const tasks = createTasks()
+      const source = new FakeEventSource()
+      const { session } = createSession(tasks, source)
+      const result = session.sendAndWait("long turn")
+      await dropTwice(tasks, source)
+      // A steer reopens the channel while the recovery still waits, and the end comes on it.
+      void session.sendAndWait("steer").catch(() => undefined)
+      await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledTimes(2))
+      expect(source.taskIds).toHaveLength(3)
+
+      tasks.listMessages.mockResolvedValue(page([closing("final", "whole answer")]))
+      source.emit(event("stepFinish", { reason: "endTurn" }), 2)
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(session.status).toBe("idle")
+      await expect(result).resolves.toMatchObject({ content: "whole answer", reason: "endTurn" })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("fails the turn when the dropped channel cannot be opened again", async () => {
+    const tasks = createTasks()
+    const source = new FakeEventSource()
+    const { session } = createSession(tasks, source)
+    const result = session.sendAndWait("box gone", { timeoutMs: 2_000 })
+    const rejection = expect(result).rejects.toThrow("box is gone (after: network)")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    vi.spyOn(source, "open").mockRejectedValueOnce(new Error("box is gone"))
+    source.disconnect(new Error("network"), 0)
 
     await rejection
     expect(session.status).toBe("error")
@@ -1237,7 +1494,7 @@ describe("Agent task session", () => {
       sort: "createdAt,desc",
       kinds: "all",
       include: "plan",
-      thread: "root",
+      count: "root",
     })
 
     const combined = withAgentTaskSessions(tasks, manager)
@@ -1265,7 +1522,7 @@ describe("Agent task session", () => {
       sort: "createdAt,desc",
       kinds: "all",
       include: "plan",
-      thread: "root",
+      count: "root",
     })
     expect(session.history).toHaveLength(100)
     expect(session.history[0]).toMatchObject({ text: "message-51" })
@@ -1320,7 +1577,7 @@ describe("Agent older history", () => {
       sort: "createdAt,desc",
       kinds: "all",
       include: "plan",
-      thread: "root",
+      count: "root",
     })
     expect(tasks.listMessages).toHaveBeenNthCalledWith(4, "task-1", {
       before: "m3",
@@ -1328,7 +1585,7 @@ describe("Agent older history", () => {
       sort: "createdAt,desc",
       kinds: "all",
       include: "plan",
-      thread: "root",
+      count: "root",
     })
     expect(first.map((item) => item.id)).toEqual(["m3", "m4"])
     expect(second.map((item) => item.id)).toEqual(["m1", "m2"])
@@ -1518,7 +1775,10 @@ describe("Agent older history", () => {
       ])
 
       newest.page = olderPage([planRow(15, "failed")])
-      await reread(session)
+      // The reopened channel reads the history once; the next drop reads it again.
+      const second = reread(session)
+      source.disconnect(new Error("network again"))
+      await second
       expect(session.history).toEqual([
         expect.objectContaining({ id: "p", lastSequence: 15, steps: steps("failed") }),
       ])
@@ -1616,7 +1876,10 @@ describe("Agent older history", () => {
       expect(spawnStatus(session)).toBe("running")
 
       // The page is still the old log's on the next reread.
-      await reread(session)
+      // The reopened channel reads the history once; the next drop reads it again.
+      const second = reread(session)
+      source.disconnect(new Error("network again"))
+      await second
       expect(spawnStatus(session)).toBe("running")
       session.close()
     })
@@ -1651,7 +1914,10 @@ describe("Agent older history", () => {
 
       // Once the Copilot recorded past that frame, the row carries it or something newer.
       newest.page = olderPage([boxRow("r21", 21), boxRow("r9", 9), spawnRow("running")])
-      await reread(session)
+      // The reopened channel reads the history once; the next drop reads it again.
+      const second = reread(session)
+      source.disconnect(new Error("network again"))
+      await second
       expect(spawnStatus(session)).toBe("running")
       session.close()
     })
@@ -1721,7 +1987,7 @@ describe("Agent older history", () => {
         sort: "createdAt,desc",
         kinds: "all",
         include: "plan",
-        thread: "root",
+        count: "root",
       })
       const ids = session.history.map((item) => item.id)
       expect(ids).toEqual(["r1", "r2", "r3", "r4", "a5", "a6", "a7"])
@@ -2579,7 +2845,7 @@ describe("Agent history item identity", () => {
       sort: "createdAt,desc",
       kinds: "all",
       include: "plan",
-      thread: "root",
+      count: "root",
     })
     expect(session.history).toEqual([
       { id: "old", kind: "user", text: "Before", at: "2026-01-01T00:00:03Z" },
@@ -2624,6 +2890,35 @@ describe("Agent history item identity", () => {
         subagent: { toolId: "tool-9", subagentId: "sub-1", status: "completed" },
       },
       {
+        id: "sr",
+        kind: "reasoning",
+        text: "Where to look",
+        at: "2026-01-01T00:00:02Z",
+        sequence: 5,
+        boxLog: 2,
+        itemId: "sr-1",
+        parentToolId: "tool-9",
+      },
+      {
+        id: "st",
+        kind: "agent",
+        text: "Found it",
+        at: "2026-01-01T00:00:02Z",
+        sequence: 6,
+        boxLog: 2,
+        itemId: "s-1",
+        parentToolId: "tool-9",
+      },
+      {
+        id: "tc",
+        kind: "tool",
+        tool: { tool: "Read", toolId: "t-1", parentToolId: "tool-9", phase: "call" },
+        at: "2026-01-01T00:00:02Z",
+        sequence: 7,
+        boxLog: 2,
+        itemId: "t-1",
+      },
+      {
         id: "r",
         kind: "reasoning",
         text: "Thought first",
@@ -2644,7 +2939,7 @@ describe("Agent history item identity", () => {
         reason: "stop",
       },
     ])
-    // The subagent's rows are its own items, read apart from the chat's history.
+    // The subagent's rows are also read alone, for its card.
     await expect(session.loadSubagent("tool-9")).resolves.toMatchObject({
       items: [
         {

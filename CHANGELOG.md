@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+- Fixed: `session({ taskId })` on the box channel goes `idle` only after the box's `stateSent`
+  frame, with `queue` and `subagents` filled; a box that never sends it is waited for 2 s. From the
+  channel's open until then the session holds every event it emits (`raw`, a running turn's
+  `streaming` and `turnStart`, `queueChange`, `subagent`, deltas and the rest) and lets them out
+  in order, when the session is already in its state at the end of the open. `delivery`, `error`
+  and the `raw` `channelDeclined` are never held; a close drops what was held. On a reopen, a
+  queued message the box no longer reports leaves `queue` at `stateSent`, so a stale queued item
+  no longer stays on screen. `stateSent` is consumed by the session, never on `raw`.
+- Fixed: `history` keeps the subagent's rows again, as in 0.3.11 (from the Copilot and live,
+  with `parentToolId`, in the box's order); the page counts only the chat's own rows. Every read of
+  the session's history asks for `count=root` instead of `thread=root`: `limit` counts the chat's
+  rows and the subagents' rows of the same stretch come with them, so a long subagent still does
+  not push the chat out of the newest page. A Copilot without `count` counts every row, as in
+  0.3.11. `loadSubagent` and the `thread` and `parentToolId` options of `listMessages` stay.
+- Added the `count: "root"` option to `agentTasks.listMessages`.
+- Behavior change: a running turn's live channel is reopened on every drop, no longer once per
+  turn. The first reconnect is immediate and drops in a row wait 1, 2, 4 s and so on, up to 30 s.
+  Every reopen with a turn running asks the box for the replay from the newest `sequence` heard,
+  so the deltas of the drop arrive live with nothing repeated, the turn ends with what was heard
+  live, and the history is read once, only for `history`, instead of every second. A box that is not the turn's one ends that turn as `interrupted`.
+  The turn fails with `error` only when the channel cannot be opened, or when, with no replay,
+  the history cannot be read for 30 s. The error "Agent live channel disconnected after one
+  recovery." is gone. A channel that drops with no turn running
+  stays closed, and the next send rereads the history before reopening it, as
+  `session({ taskId })` does: what ran meanwhile enters `history` (with `historyLoaded`) and a turn
+  the box still runs is followed through the replay.
+
 ## 0.3.12
 
 This release carries the `GOOGLE` provider for the Antigravity API key, as types and an accepted
