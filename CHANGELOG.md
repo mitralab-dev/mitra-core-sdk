@@ -2,7 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
-## Unreleased
+## 0.3.13
+
+This release carries the chat resilience for the Crew: the queue arrives with the session's open
+(the box's `stateSent`, mitra-sandbox#900), a running turn's channel reopened on every drop with
+the box's replay, and the history with the subagent's rows again (#164, #158).
 
 - Fixed: `session({ taskId })` on the box channel goes `idle` only after the box's `stateSent`
   frame, with `queue` and `subagents` filled; a box that never sends it is waited for 2 s. From the
