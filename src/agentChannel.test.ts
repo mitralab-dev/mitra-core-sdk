@@ -2853,6 +2853,54 @@ describe("Agent direct channel steering", () => {
     session.close()
   })
 
+  it("does not answer a bind sent during a turn with that turn when its echo comes past 35 s", async () => {
+    vi.useFakeTimers()
+    const tasks = createTasks(offer(BOX_URL, 3))
+    const { session } = open(tasks)
+    const idOf = (frame: unknown) => (frame as { clientMessageId?: string }).clientMessageId
+    const errors: unknown[] = []
+    session.on("error", (error) => errors.push(error))
+
+    const a = session.sendAndWait("List 40 animals")
+    await vi.waitFor(() => expect(FakeWebSocket.last().sent).toHaveLength(1))
+    const socket = FakeWebSocket.last()
+    socket.receive(
+      "stepStart",
+      { lifecycle: { turnId: "turn-1", clientMessageId: idOf(socket.sent[0]) } },
+      4,
+    )
+    await vi.waitFor(() => expect(session.status).toBe("streaming"))
+
+    let bSettled = false
+    const b = session.sendAndWait("Bind it", { workspaceId: 42 })
+    void b.then(
+      () => {
+        bSettled = true
+      },
+      () => {
+        bSettled = true
+      },
+    )
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    const bId = idOf(tasks.sendInput.mock.calls[0]?.[1])
+    await vi.advanceTimersByTimeAsync(36_000)
+
+    socket.receive("textDelta", { text: "Lions", lifecycle: { turnId: "turn-1" } })
+    socket.receive("stepFinish", { reason: "stop", lifecycle: { turnId: "turn-1" } }, 5)
+    await expect(a).resolves.toMatchObject({ content: "Lions" })
+    await vi.advanceTimersByTimeAsync(10)
+    expect(bSettled).toBe(false)
+    expect(errors).toEqual([])
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
+    expect(socket.sent).toHaveLength(1)
+
+    socket.receive("stepStart", { lifecycle: { turnId: "turn-2", clientMessageId: bId } }, 6)
+    socket.receive("textDelta", { text: "Bound", lifecycle: { turnId: "turn-2" } })
+    socket.receive("stepFinish", { reason: "stop", lifecycle: { turnId: "turn-2" } }, 7)
+    await expect(b).resolves.toMatchObject({ content: "Bound", reason: "stop" })
+    session.close()
+  })
+
   it("does not fail a bind the Copilot took when the box never echoes it, nor send it again", async () => {
     vi.useFakeTimers()
     const tasks = createTasks(offer(BOX_URL, 3))

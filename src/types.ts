@@ -1277,7 +1277,8 @@ export interface AgentTaskCreateInput {
   /**
    * The workspace whose included AI pays for the chat: a UUID names a workspace of the new Mitra, a
    * positive integer one of the old Mitra. The Copilot binds it to the chat once and refuses a
-   * person who is not a developer of it. Absent, the person's own rule applies.
+   * person who is not a developer of it. Absent, the person's own rule applies. A T3 chat can only
+   * be bound here: the Copilot refuses the bind by message for it.
    */
   workspaceId?: string | number
   /**
@@ -1402,7 +1403,8 @@ export type AgentTaskInput =
       reasoningEffort?: string
       /**
        * Binds the chat to this workspace when it has none yet, as `AgentTaskCreateInput.workspaceId`.
-       * A chat bound to another workspace refuses the message with 409.
+       * A chat bound to another workspace refuses the message with 409, and so do a T3 chat and a
+       * chat that already has messages: only a runner chat that has not started is bound here.
        */
       workspaceId?: string | number
       /**

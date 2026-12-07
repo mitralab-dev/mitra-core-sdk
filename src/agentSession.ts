@@ -123,7 +123,8 @@ export interface NewAgentTaskSessionOptions {
   userId?: string
   /**
    * The workspace whose included AI pays for the chat (UUID for the new Mitra, positive integer for
-   * the old one). Omitted means the person's own rule.
+   * the old one). Omitted means the person's own rule. A chat on T3 can only be bound here, at
+   * creation: the Copilot refuses the bind by message for it (409).
    */
   workspaceId?: string | number
   /** Runtime the task is born on. Omitted means the Copilot server default. */
@@ -158,6 +159,9 @@ export interface AgentSendOptions {
   /**
    * The workspace whose included AI pays for the chat (UUID for the new Mitra, positive integer for
    * the old one). The Copilot binds it to a chat that has none and refuses another one with 409.
+   * Binding by message works only on a runner chat that has not started: the Copilot answers 409
+   * for a T3 chat and for a chat that already has messages, and asking for the box channel may
+   * move a chat to T3. A T3 chat names its workspace at creation (`NewAgentTaskSessionOptions`).
    * The box channel cannot carry it, so one this session does not know the chat is bound to goes
    * over `POST /inputs` even with the channel up, and the box answers it on the channel. Until that
    * answer every message of the session goes the same way; after it, the same workspace goes over
@@ -716,6 +720,10 @@ function messageInput(prompt: string, options: AgentSendOptions): AgentTaskInput
     ...(options.mode ? { mode: options.mode } : {}),
   }
 }
+
+// What the hand-over of an input says: taken, refused, or, for a message the Copilot took whose
+// echo from the box never came, held by the Copilot with no turn known yet.
+type Admission = boolean | "held"
 
 // `42` and `"42"` name the same workspace, as do a UUID's two cases. No trim: the Copilot refuses a
 // padded id, so `" 42"` must count as another workspace and reach that 400.
@@ -1917,7 +1925,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       waiter?.reject(error)
       return false
     }
-    let taken: boolean
+    let taken: Admission
     try {
       const { admitted } = await this.handOver(input, clientMessageId, true)
       handedOver()
@@ -1932,7 +1940,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
         steered.refusal ?? new AgentTaskTurnError("The Agent box did not take the message."),
       )
     }
-    if (!steered.queued) this.steerTaken(steered)
+    if (taken === "held") this.holdSteer(steered)
+    else if (!steered.queued) this.steerTaken(steered)
     this.acceptOnce(clientMessageId)
     return true
   }
@@ -2002,7 +2011,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
           return
         }
         // A box that does not echo the id is only heard here. A queued one is not in a turn yet.
-        if (!steered.queued) this.steerTaken(steered)
+        if (admitted === "held") this.holdSteer(steered)
+        else if (!steered.queued) this.steerTaken(steered)
         this.acceptOnce(steered.clientMessageId)
       })
       .catch((error: unknown) => {
@@ -2025,6 +2035,17 @@ class CoreAgentTaskSession implements AgentTaskSession {
     if (!this.strayedSteers.includes(steered)) return
     this.strayedSteers = this.strayedSteers.filter((pending) => pending !== steered)
     this.openTurnFor(steered.waiter)
+  }
+
+  // The Copilot holds the message and the box has not said where it went: not the running turn's
+  // until a frame names it, so that turn's end does not answer it. It waits as a queued one does,
+  // for the `steer`, `stepStart` or `messageQueued` that names it.
+  private holdSteer(steered: SteeredMessage): void {
+    if (steered.taken) return
+    steered.queued = true
+    if (!this.steers.includes(steered)) return
+    this.steers = this.steers.filter((pending) => pending !== steered)
+    this.strayedSteers.push(steered)
   }
 
   private steerOpenedBy(lifecycle: Record<string, unknown> | null): void {
@@ -2470,7 +2491,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
 
   /** True once the server took the input; false when the box refused it on the stream. */
   private async sendInput(input: AgentTaskInput): Promise<boolean> {
-    return (await this.handOver(input)).admitted
+    return (await (await this.handOver(input)).admitted) !== false
   }
 
   // Resolves once the input left this session; `admitted` then says whether the server took it.
@@ -2480,7 +2501,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     input: AgentTaskInput,
     clientMessageId?: string,
     steering = false,
-  ): Promise<{ admitted: Promise<boolean>; echoed: boolean }> {
+  ): Promise<{ admitted: Promise<Admission>; echoed: boolean }> {
     if (!this._taskId) throw new Error("Agent task has not been created.")
     // A workspace the chat is not known to be bound to goes to the Copilot, which binds it or
     // refuses it; the box would not take it there. The same one again keeps the socket.
@@ -2555,16 +2576,17 @@ class CoreAgentTaskSession implements AgentTaskSession {
     // The 202 comes once the Copilot bound the workspace and listed the message, before the box
     // took it (mitra-copilot StreamRelayService.routeUserMessage). Until the box echoes it, every
     // next message goes the same way, so none can pass this one on the socket. A missing echo is
-    // no failure: the Copilot holds the message as any REST one.
+    // no failure, the Copilot holds the message, but no sign of where it went either: it is
+    // `held`, and only a frame naming it places it in a turn.
     const admitted = echo.admitted.then(
-      (taken) => {
+      (taken): Admission => {
         this.pendingEchoes -= 1
         if (taken && workspace !== undefined) this.boundWorkspaceId = workspace
         return taken
       },
-      () => {
+      (): Admission => {
         this.pendingEchoes -= 1
-        return true
+        return "held"
       },
     )
     return { admitted, echoed: true }
