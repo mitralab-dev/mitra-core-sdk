@@ -651,6 +651,11 @@ interface SteeredMessage {
   queued?: boolean
   /** The refusal the box sent naming this message, which its waiter rejects with. */
   refusal?: AgentTaskTurnError
+  /**
+   * Taken by the Copilot with no echo from the box in time: no admission waits for it any more,
+   * so a refusal naming it is the only end it gets.
+   */
+  held?: boolean
 }
 
 // A reading that does not parse is dropped, not surfaced as an error: the meter is a side
@@ -2043,6 +2048,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
   private holdSteer(steered: SteeredMessage): void {
     if (steered.taken) return
     steered.queued = true
+    steered.held = true
     if (!this.steers.includes(steered)) return
     this.steers = this.steers.filter((pending) => pending !== steered)
     this.strayedSteers.push(steered)
@@ -3037,6 +3043,13 @@ class CoreAgentTaskSession implements AgentTaskSession {
           (pending) => pending.clientMessageId === refused,
         )
         if (steered) steered.refusal = new AgentTaskTurnError(message, code)
+        // A held message has no admission left to hand the refusal to: it ends here, and the
+        // running turn, which is not its own, goes on.
+        if (steered?.held && !steered.taken) {
+          this.forgetSteer(steered)
+          this.deliveryEnded(steered.clientMessageId, "failed")
+          steered.waiter?.reject(steered.refusal)
+        }
         return false
       }
     } else if (!payload?.lifecycle && !this.dispatching && this.pendingSteers > 0) return false

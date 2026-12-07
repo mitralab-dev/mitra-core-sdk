@@ -17,7 +17,7 @@ All notable changes to this project are documented in this file.
   or without `workspaceId`, so none can pass it on the socket; after it, the same workspace goes
   over the socket without the field. A message the Copilot took does not fail when the box never
   echoes it, nor joins the running turn: it waits, as a queued one does, for a frame that names
-  it. A refusal (`400`, `403`, `409`) rejects that message as any input error does and is not remembered. The field is
+  it, and a box refusal naming it rejects it with `AgentTaskTurnError`, leaving that turn alone. A refusal (`400`, `403`, `409`) rejects that message as any input error does and is not remembered. The field is
   sent whenever defined, not only when truthy, so a bad value reaches the Copilot's `400`; `null`
   counts as absent. Sent with a turn running, the message follows the chat's model, as any message
   that goes to the Copilot then. A message pushed over the Copilot while an echo is pending also
