@@ -1275,6 +1275,12 @@ export interface AgentTaskCreateInput {
   /** Owner for an on-behalf chat. Requires AGENT_WRITE in the current app. */
   userId?: string
   /**
+   * The workspace whose included AI pays for the chat: a UUID names a workspace of the new Mitra, a
+   * positive integer one of the old Mitra. The Copilot binds it to the chat once and refuses a
+   * person who is not a developer of it. Absent, the person's own rule applies.
+   */
+  workspaceId?: string | number
+  /**
    * Opens an ownerless chat that belongs to the named agent. Requires AGENT_WRITE and an
    * agent holding a connection; mutually exclusive with `userId`.
    */
@@ -1394,6 +1400,11 @@ export type AgentTaskInput =
       content: string
       agentType?: string
       reasoningEffort?: string
+      /**
+       * Binds the chat to this workspace when it has none yet, as `AgentTaskCreateInput.workspaceId`.
+       * A chat bound to another workspace refuses the message with 409.
+       */
+      workspaceId?: string | number
       /**
        * With a turn running, as T3's composer: `queue` puts the message in T3's queue behind it and
        * `steer` takes it into the running turn. A box given none lets T3 decide. The Copilot passes
