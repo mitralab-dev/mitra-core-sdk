@@ -1,7 +1,9 @@
 /**
  * What the Server Function of an app's agent turn hook receives as `event`: the start or the end
  * of an agent turn of a chat on an agent box, as `mitra-functions` hands it over. Every field is
- * always there and one without a value is null, so both types have the same shape.
+ * always there and one without a value is null, so both types have the same shape; the exception
+ * is a field a newer `mitra-functions` added (`compactions`, `backgroundAfter`, `wakeId`), absent from one
+ * that predates it.
  *
  * Delivery is at least once and out of order: the function must be idempotent by `eventId`, and
  * tell start from end by `type` and `turnId`, never by arrival. It runs as whoever configured the
@@ -25,6 +27,12 @@ interface AgentTurnEventBase {
   turnId: string
   /** The id the client sent the opening message with, when it sent one. */
   clientMessageId: string | null
+  /**
+   * The wake-up that opened the turn: set on a turn the box opens by itself, when background work
+   * finishes or the provider wakes it; null on a turn a message opened. Absent from a
+   * `mitra-functions` that predates it.
+   */
+  wakeId?: string | null
   /** ISO-8601 in UTC, always with milliseconds (`2026-11-11T10:00:42.000Z`), as every date here. */
   occurredAt: string
 }
@@ -42,6 +50,8 @@ export interface AgentTurnStartedEvent extends AgentTurnEventBase {
   supersedes: false
   /** Absent from a `mitra-functions` that predates it. */
   compactions?: AgentTurnEventCompaction[]
+  /** Absent from a `mitra-functions` that predates it. */
+  backgroundAfter?: null
 }
 
 export interface AgentTurnEndedEvent extends AgentTurnEventBase {
@@ -78,6 +88,13 @@ export interface AgentTurnEndedEvent extends AgentTurnEventBase {
    * end no box closed. Absent from a `mitra-functions` that predates it.
    */
   compactions?: AgentTurnEventCompaction[]
+  /**
+   * How many pieces of background work (a subagent, a command) are still running when the turn
+   * ends; 0 when none are. Null when the box did not say, as on an end no box closed: unknown,
+   * never zero. When that work finishes and the box wakes up, the end of that turn carries the
+   * updated count. Absent from a `mitra-functions` that predates it.
+   */
+  backgroundAfter?: number | null
 }
 
 /** What the turn consumed. A null field is one the provider did not report, never zero. */

@@ -68,6 +68,36 @@ describe("agent turn hook event", () => {
     expect(isAgentTurnEvent(later)).toBe(true)
   })
 
+  it("accepts events with and without the background count", () => {
+    const withCount: AgentTurnEndedEvent = { ...ended, backgroundAfter: 2 }
+    const unknownCount: AgentTurnEndedEvent = {
+      ...ended,
+      status: "REJECTED",
+      backgroundAfter: null,
+    }
+    const startedWithField: AgentTurnStartedEvent = { ...started, backgroundAfter: null }
+
+    expect(isAgentTurnEvent(withCount)).toBe(true)
+    expect(isAgentTurnEvent(unknownCount)).toBe(true)
+    expect(isAgentTurnEvent(startedWithField)).toBe(true)
+    // A mitra-functions that predates the field leaves it out of both events.
+    expect(isAgentTurnEvent(ended)).toBe(true)
+    expect(isAgentTurnEvent(started)).toBe(true)
+  })
+
+  it("accepts events with and without the wake-up id", () => {
+    const wokeStarted: AgentTurnStartedEvent = { ...started, wakeId: "wake-1" }
+    const wokeEnded: AgentTurnEndedEvent = { ...ended, wakeId: "wake-1", backgroundAfter: 0 }
+    const messageEnded: AgentTurnEndedEvent = { ...ended, wakeId: null }
+
+    expect(isAgentTurnEvent(wokeStarted)).toBe(true)
+    expect(isAgentTurnEvent(wokeEnded)).toBe(true)
+    expect(isAgentTurnEvent(messageEnded)).toBe(true)
+    // A mitra-functions that predates the field leaves it out of both events.
+    expect(isAgentTurnEvent(started)).toBe(true)
+    expect(isAgentTurnEvent(ended)).toBe(true)
+  })
+
   it("refuses the input of another caller", () => {
     for (const value of [
       null,

@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+- `AgentTurnEndedEvent` gains the optional `backgroundAfter`: how many pieces of background work
+  (a subagent, a command) still run when the turn ends, 0 when none, null when the box did not
+  say (an end no box closed). The end of the turn the box opens when that work finishes carries
+  the updated count. `AgentTurnStartedEvent` has it null, and a `mitra-functions` that predates it
+  leaves it out of both; `isAgentTurnEvent` does not look at it.
+- `AgentTurnEvent` gains the optional `wakeId`, on the start and the end: the wake-up that
+  opened the turn when the box opened it by itself (background work finished or the provider woke
+  it), null on a turn a message opened. A `mitra-functions` that predates it leaves it out;
+  `isAgentTurnEvent` does not look at it.
 - Fixed: `steerQueueItem`, `removeQueueItem`, `editQueueItem` and `resumeQueue` called while a
   turn runs and its channel reconnects (the channel's own redial, or the session's reopen and its
   wait of up to 30 s) wait for the channel and go out on it, in the order they were called,
