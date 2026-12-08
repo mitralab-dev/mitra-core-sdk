@@ -1142,6 +1142,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
   private turnBaselineIds = new Set<string>()
   private readonly subagentsById = new Map<string, AgentSubagent>()
   private readonly subagentSequences = new Map<string, number>()
+  // The tool ids of the cards `openSpawnOffPage` opened ahead of the page, until their rows come.
+  private readonly spawnsAhead = new Set<string>()
   private queueItems: AgentQueueItem[] = []
   // The ids the box put in T3's queue on the connection it opened last, kept until its
   // `stateSent`: what the session holds and the box did not report left the queue while nothing
@@ -1389,9 +1391,28 @@ class CoreAgentTaskSession implements AgentTaskSession {
       return rowOrHeld(held, row, liveComparable)
     })
     this._hasOlder = hasOlderRows(whole)
-    this._history = [...older, ...this._history.filter((item) => !taken.has(item))]
+    // A card whose row this read did not reach stays ahead of the rows it brought.
+    const ahead = this.spawnsAheadOfRows().filter((item) => !taken.has(item))
+    this._history = [
+      ...ahead,
+      ...older,
+      ...this._history.filter((item) => !taken.has(item) && !ahead.includes(item)),
+    ]
+    // A spawn held live (the card a reopen opened ahead of the page) carries the box's state of
+    // its subagent: its row takes that state by the rule the reread uses.
+    const cursor = liveComparable
+      ? historyCursorOf(this._history.filter((item) => !item.id.startsWith("live:")))
+      : undefined
+    for (const held of taken) {
+      if (cursor === undefined || held.kind !== "tool" || held.subagent === undefined) continue
+      const subagent = [...this.subagentsById.values()].find(
+        (known) => known.toolId === held.tool.toolId,
+      )
+      if (subagent) this.keepNewerSubagent(subagent, cursor)
+    }
+    this.forgetSpawnsAhead()
     this.emit("historyLoaded", { history: this.history })
-    return older
+    return this._history.slice(ahead.length, ahead.length + older.length)
   }
 
   async loadSubagent(
@@ -1568,37 +1589,53 @@ class CoreAgentTaskSession implements AgentTaskSession {
     // the page, at its first version's place: dropped, its last update has no frame left to come
     // back, and the `loadOlder` read before it lands that row older.
     const cursor = liveComparable ? historyCursorOf(rows) : undefined
+    // A page that does not reach the history drops the cards a reopen opened ahead of it, and
+    // the box does not send their subagents again on the next reopen (the same `sequence`): one
+    // whose subagent has not ended stays ahead, until `loadOlder` brings its row.
+    const ahead =
+      anchor < 0
+        ? this.spawnsAheadOfRows().filter(
+            (item) =>
+              !used.has(item) &&
+              item.kind === "tool" &&
+              !SUBAGENT_END_STATUSES.has(item.subagent?.status ?? ""),
+          )
+        : []
     const unrecorded =
       cursor === undefined
         ? []
         : replaced.filter(
             (item) =>
               !used.has(item) &&
+              !ahead.includes(item) &&
               item.id.startsWith("live:") &&
               item.sequence !== undefined &&
               (item.kind === "plan" || item.sequence > cursor.sequence),
           )
-    this._history = [...kept, ...merged, ...unrecorded]
+    this._history = [...ahead, ...kept, ...merged, ...unrecorded]
+    this.forgetSpawnsAhead()
     // A `loadOlder` in flight reads before the oldest row: it still fits while that row stays.
     if (anchor < 0 || oldestRowOf(this._history)?.id !== oldest) this.historyGeneration += 1
-    // The Copilot overwrites the spawn row's subagent without moving its sequence, so the row
-    // cannot say how new it is. A subagent never leaves an end status, so an end status wins on
-    // either side. Between two others, a frame past every row read may not have reached the
-    // Copilot yet; one at or before them already did, and the row carries it or something newer.
     if (cursor === undefined) return
-    for (const subagent of this.subagentsById.values()) {
-      const row = this._history.find(
-        (item) => item.kind === "tool" && item.tool.toolId === subagent.toolId,
-      )
-      const rowStatus = row?.kind === "tool" ? row.subagent?.status : undefined
-      if (rowStatus !== undefined && SUBAGENT_END_STATUSES.has(rowStatus)) continue
-      const applied = this.subagentSequences.get(subagent.subagentId)
-      if (
-        SUBAGENT_END_STATUSES.has(subagent.status) ||
-        (applied !== undefined && applied > cursor.sequence)
-      ) {
-        this.writeSubagentOnSpawn(subagent)
-      }
+    for (const subagent of this.subagentsById.values()) this.keepNewerSubagent(subagent, cursor)
+  }
+
+  // The Copilot overwrites the spawn row's subagent without moving its sequence, so the row
+  // cannot say how new it is. A subagent never leaves an end status, so an end status wins on
+  // either side. Between two others, a frame past every row read may not have reached the
+  // Copilot yet; one at or before them already did, and the row carries it or something newer.
+  private keepNewerSubagent(subagent: AgentSubagent, cursor: AgentHistoryCursor): void {
+    const row = this._history.find(
+      (item) => item.kind === "tool" && item.tool.toolId === subagent.toolId,
+    )
+    const rowStatus = row?.kind === "tool" ? row.subagent?.status : undefined
+    if (rowStatus !== undefined && SUBAGENT_END_STATUSES.has(rowStatus)) return
+    const applied = this.subagentSequences.get(subagent.subagentId)
+    if (
+      SUBAGENT_END_STATUSES.has(subagent.status) ||
+      (applied !== undefined && applied > cursor.sequence)
+    ) {
+      this.writeSubagentOnSpawn(subagent)
     }
   }
 
@@ -3261,8 +3298,77 @@ class CoreAgentTaskSession implements AgentTaskSession {
         : {}),
     }
     this.subagentsById.set(subagentId, subagent)
+    const opened = this.openSpawnOffPage(toolId, payload?.opening, event)
     this.writeSubagentOnSpawn(subagent)
+    if (opened) this.emit("historyLoaded", { history: this.history })
     this.emit("subagent", { ...subagent, ...sequenceOf(event) })
+  }
+
+  // The card of a subagent is its spawn row, which a reopen does not load when it is older than
+  // the page (Crew, F5). The box's state then says how the subagent opened (`opening`: the
+  // `toolCall` frame and its `sequence`), and that call enters as its live frame would, ahead of
+  // the oldest row: the row `loadOlder` brings takes its place (`samePiece`). A box that does not
+  // send `opening`, or a history that has the spawn, is left as it was.
+  private openSpawnOffPage(toolId: string, opening: unknown, event: AgentTaskEvent): boolean {
+    const open = asObject(opening)
+    const call = asObject(open?.toolCall)
+    // Without its item id, the row `loadOlder` brings could not take its place: two cards.
+    if (call?.toolId !== toolId || typeof call.itemId !== "string") return false
+    if (this._history.some((item) => item.kind === "tool" && item.tool.toolId === toolId)) {
+      return false
+    }
+    const frame: AgentTaskEvent = {
+      type: "toolCall",
+      payload: call,
+      timestamp: event.timestamp,
+      ...(typeof open?.sequence === "number" ? { sequence: open.sequence } : {}),
+    }
+    const end = this._history.length
+    this.liveTool(toolEventOf(frame, call, "call"), frame)
+    const [spawn] = this._history.splice(end, 1)
+    if (spawn === undefined) return false
+    // Ahead of the oldest row (with none, after the cards already opened), in the box's order
+    // among those cards.
+    let at = this._history.findIndex((item) => !item.id.startsWith("live:"))
+    if (at < 0) {
+      at = 0
+      this._history.forEach((item, index) => {
+        if (this.isSpawnAhead(item)) at = index + 1
+      })
+    }
+    while (at > 0) {
+      const before = this._history[at - 1]
+      if (!this.isSpawnAhead(before) || before?.sequence === undefined) break
+      if (spawn.sequence === undefined || before.sequence <= spawn.sequence) break
+      at -= 1
+    }
+    this._history.splice(at, 0, spawn)
+    this.spawnsAhead.add(toolId)
+    return true
+  }
+
+  private isSpawnAhead(item: AgentTimelineItem | undefined): boolean {
+    return (
+      item?.kind === "tool" &&
+      item.id.startsWith("live:") &&
+      item.tool.phase === "call" &&
+      item.tool.toolId !== undefined &&
+      this.spawnsAhead.has(item.tool.toolId)
+    )
+  }
+
+  private spawnsAheadOfRows(): AgentTimelineItem[] {
+    return this._history.filter((item) => this.isSpawnAhead(item))
+  }
+
+  // A card leaves the set once its row took its place or a reread dropped it.
+  private forgetSpawnsAhead(): void {
+    for (const toolId of this.spawnsAhead) {
+      const held = this._history.some(
+        (item) => item.kind === "tool" && item.tool.toolId === toolId && this.isSpawnAhead(item),
+      )
+      if (!held) this.spawnsAhead.delete(toolId)
+    }
   }
 
   // The call that spawned it carries its last state, as the history records it.

@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+- Fixed: a subagent still running whose spawn row is older than the page a reopen loads (F5 in
+  a long turn) shows its card again. A box that sends `opening` on the reopen's `subagentUpdate`
+  (the `toolCall` frame that spawned it and its `sequence`) gets that call into `history` as the
+  live frame would make it, under a `live:` id, ahead of the oldest row loaded and with the
+  `subagent` state, and the session emits `historyLoaded`. The row `loadOlder` brings takes its
+  place, with no second card, and keeps the box's state when the Copilot had not recorded it
+  yet. The card stays ahead of the rows until its row comes: through a `loadOlder` that does not
+  reach it, and through a reread that does not reach the history while its subagent has not
+  ended. Cards of several subagents follow the box's order. A box without `opening`, or a call
+  without `itemId`, leaves `history` as before.
+- Behavior change: a tool call heard live whose row a later `loadOlder` brings keeps the
+  subagent state the session heard when the Copilot had not recorded it yet (the rule the reread
+  already used), instead of the row's older one.
+
 ## 0.3.13
 
 This release carries the chat resilience for the Crew: the queue arrives with the session's open
