@@ -36,6 +36,7 @@ const TASK: AgentTask = {
 
 const BOX_URL = "wss://49999-box1.e2b.app/api/mitra/chat/ws?grant=secret"
 const FRESH_BOX_URL = "wss://49999-box1.e2b.app/api/mitra/chat/ws?grant=fresh"
+const OTHER_BOX_URL = "wss://49999-box2.e2b.app/api/mitra/chat/ws?grant=other"
 const API_URL = "https://api.mitralab.ai"
 
 const EMPTY_PAGE: Page<never> = {
@@ -3240,5 +3241,230 @@ describe("sleep", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe("Agent queue commands while the running turn's channel reconnects", () => {
+  // Crew: with the turn running and the channel down, "send now" was refused at once and the dev
+  // sent the message again three times.
+  async function runningTurn(tasks: ReturnType<typeof createTasks>) {
+    const { session } = open(tasks)
+    const errors: string[] = []
+    session.on("error", ({ error }) => errors.push(error))
+    session.send("long task")
+    await vi.waitFor(() => expect(FakeWebSocket.last().sent).toHaveLength(1))
+    FakeWebSocket.last().receive("stepStart", { lifecycle: { turnId: "turn-1" } }, 4)
+    await vi.waitFor(() => expect(session.status).toBe("streaming"))
+    return { session, errors }
+  }
+  const commandsOf = (socket: FakeWebSocket) =>
+    socket.sent.filter((frame) => (frame as { type: string }).type !== "replay")
+
+  it("sends the commands clicked during the channel's own redial once it is back, in click order", async () => {
+    vi.useFakeTimers()
+    const tasks = createTasks(offer(BOX_URL, 3))
+    const { session, errors } = await runningTurn(tasks)
+
+    FakeWebSocket.last().drop()
+    session.steerQueueItem("q-1")
+    session.editQueueItem("q-2", "edited")
+    session.removeQueueItem("q-3")
+    session.resumeQueue()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(errors).toEqual([])
+
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.waitFor(() => expect(commandsOf(FakeWebSocket.last())).toHaveLength(4))
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect(commandsOf(FakeWebSocket.last())).toEqual([
+      { type: "queued-message.promote-to-steer", clientMessageId: "q-1" },
+      { type: "queued-run.edit", clientMessageId: "q-2", text: "edited" },
+      { type: "queued-run.cancel", clientMessageId: "q-3" },
+      { type: "queue.resume" },
+    ])
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+    expect(errors).toEqual([])
+    session.close()
+  })
+
+  it("sends a steer clicked while the session waits to reopen the turn's channel once it reopens", async () => {
+    vi.useFakeTimers()
+    const tasks = createTasks(offer(BOX_URL, 3))
+    const { session, errors } = await runningTurn(tasks)
+
+    // Superseded, the drop goes to the session, which reopens at once and waits 1 s on the next.
+    FakeWebSocket.last().drop(4409)
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2))
+    await vi.advanceTimersByTimeAsync(0)
+    FakeWebSocket.last().drop(4409)
+    session.steerQueueItem("q-1")
+    session.steerQueueItem("q-2")
+    await vi.advanceTimersByTimeAsync(500)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect(errors).toEqual([])
+
+    await vi.advanceTimersByTimeAsync(500)
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(3))
+    await vi.waitFor(() => expect(commandsOf(FakeWebSocket.last())).toHaveLength(2))
+    expect(commandsOf(FakeWebSocket.last())).toEqual([
+      { type: "queued-message.promote-to-steer", clientMessageId: "q-1" },
+      { type: "queued-message.promote-to-steer", clientMessageId: "q-2" },
+    ])
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+    expect(errors).toEqual([])
+    session.close()
+  })
+
+  it("fails a command as before when the reconnect gives the box up", async () => {
+    vi.useFakeTimers()
+    const channel = vi
+      .fn<NonNullable<AgentTasksModule["channel"]>>()
+      .mockResolvedValueOnce({ wsUrl: BOX_URL, lastSequence: 0 })
+      .mockResolvedValue(null)
+    const tasks = createTasks(channel)
+    const { session, errors } = await runningTurn(tasks)
+
+    FakeWebSocket.last().drop()
+    session.steerQueueItem("q-1")
+    await vi.advanceTimersByTimeAsync(0)
+    expect(errors).toEqual([])
+
+    // The redial finds no offer, and the session's reopen lands on the Copilot's stream.
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.waitFor(() =>
+      expect(errors).toEqual([
+        "Failed to steer the queued Agent message: The Agent queued-message.promote-to-steer was not sent: the box channel is not connected right now.",
+      ]),
+    )
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+    session.close()
+  })
+
+  it("sends nothing for a command waiting for the channel when the session closes", async () => {
+    vi.useFakeTimers()
+    const tasks = createTasks(offer(BOX_URL, 3))
+    const { session, errors } = await runningTurn(tasks)
+
+    FakeWebSocket.last().drop()
+    session.resumeQueue()
+    await vi.advanceTimersByTimeAsync(0)
+    session.close()
+    await vi.advanceTimersByTimeAsync(1_000)
+
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    expect(FakeWebSocket.last().sent).toHaveLength(1)
+    expect(errors).toEqual([])
+  })
+
+  it("fails a command at once with no turn running and the channel down, as before", async () => {
+    const tasks = createTasks(offer())
+    const { session } = open(tasks)
+    const errors: string[] = []
+    session.on("error", ({ error }) => errors.push(error))
+    const result = session.sendAndWait("hello")
+    await vi.waitFor(() => expect(FakeWebSocket.last().sent).toHaveLength(1))
+    const socket = FakeWebSocket.last()
+    socket.receive("stepStart", { lifecycle: { turnId: "turn-1" } }, 1)
+    socket.receive("stepFinish", { reason: "stop", lifecycle: { turnId: "turn-1" } }, 2)
+    await result
+    // No turn to resume: the channel is not redialed and the session hears the drop.
+    socket.drop()
+
+    session.steerQueueItem("q-1")
+    await vi.waitFor(() =>
+      expect(errors).toEqual([
+        "Failed to steer the queued Agent message: The Agent queued-message.promote-to-steer was not sent: the box channel is not connected right now.",
+      ]),
+    )
+    expect(socket.sent).toHaveLength(1)
+  })
+
+  it("hands the redialed wire over before channelConnected: a command sent on that event goes out on it", async () => {
+    vi.useFakeTimers()
+    const tasks = createTasks(offer(BOX_URL, 3))
+    const { session, errors } = await runningTurn(tasks)
+    session.on("raw", (event) => {
+      if (event.type === "channelConnected") session.steerQueueItem("q-1")
+    })
+
+    FakeWebSocket.last().drop()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2))
+
+    expect(commandsOf(FakeWebSocket.last())).toEqual([
+      { type: "queued-message.promote-to-steer", clientMessageId: "q-1" },
+    ])
+    expect(errors).toEqual([])
+    session.close()
+  })
+
+  it("fails a command waiting for the channel as before when the turn ends before the reconnect", async () => {
+    vi.useFakeTimers()
+    const channel = vi
+      .fn<NonNullable<AgentTasksModule["channel"]>>()
+      .mockResolvedValueOnce({ wsUrl: BOX_URL, lastSequence: 3 })
+      .mockResolvedValue({ wsUrl: OTHER_BOX_URL, lastSequence: 0 })
+    const tasks = createTasks(channel)
+    const { session, errors } = await runningTurn(tasks)
+
+    FakeWebSocket.last().drop()
+    session.steerQueueItem("q-1")
+    await vi.advanceTimersByTimeAsync(0)
+    expect(errors).toEqual([])
+
+    // The redial reaches another box: the turn it ran on is gone and ends before the new wire.
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2))
+    await vi.waitFor(() =>
+      expect(errors).toEqual([
+        "Failed to steer the queued Agent message: The Agent queued-message.promote-to-steer was not sent: the box channel is not connected right now.",
+      ]),
+    )
+    expect(session.status).toBe("idle")
+    expect(commandsOf(FakeWebSocket.last())).toEqual([])
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+    session.close()
+  })
+
+  it("sends fifth a command clicked on channelConnected while the four before it still wait", async () => {
+    vi.useFakeTimers()
+    const tasks = createTasks(offer(BOX_URL, 3))
+    const { session, errors } = await runningTurn(tasks)
+    session.on("raw", (event) => {
+      if (event.type === "channelConnected") session.removeQueueItem("q-5")
+    })
+
+    FakeWebSocket.last().drop()
+    session.steerQueueItem("q-1")
+    session.editQueueItem("q-2", "edited")
+    session.removeQueueItem("q-3")
+    session.resumeQueue()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.waitFor(() => expect(commandsOf(FakeWebSocket.last())).toHaveLength(5))
+
+    expect(commandsOf(FakeWebSocket.last())).toEqual([
+      { type: "queued-message.promote-to-steer", clientMessageId: "q-1" },
+      { type: "queued-run.edit", clientMessageId: "q-2", text: "edited" },
+      { type: "queued-run.cancel", clientMessageId: "q-3" },
+      { type: "queue.resume" },
+      { type: "queued-run.cancel", clientMessageId: "q-5" },
+    ])
+    expect(errors).toEqual([])
+    session.close()
+  })
+
+  it("sends a command at once with the channel up and a turn running, as before", async () => {
+    const tasks = createTasks(offer())
+    const { session, errors } = await runningTurn(tasks)
+
+    session.steerQueueItem("q-1")
+
+    expect(FakeWebSocket.last().sent.at(-1)).toEqual({
+      type: "queued-message.promote-to-steer",
+      clientMessageId: "q-1",
+    })
+    expect(errors).toEqual([])
+    session.close()
   })
 })

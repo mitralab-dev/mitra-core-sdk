@@ -1102,6 +1102,13 @@ class CoreAgentTaskSession implements AgentTaskSession {
   // after the interrupted terminal (dev, 2026-09-14); that text must not open a turn of its own.
   private readonly finishedTurnIds: string[] = []
   private recoveryPromise: Promise<void> | null = null
+  // The channel's own redial of the running turn: the session keeps its connection, but nothing
+  // reaches the box until `channelConnected` or the drop the redial gives up with.
+  private channelRedialing = false
+  // Queue commands clicked while the running turn's channel reconnects wait for it here, chained
+  // so they reach the box in the order they were clicked.
+  private queueCommandTail: Promise<unknown> | null = null
+  private channelWaiters: (() => void)[] = []
   private recoveryGeneration = 0
   // Cancels the running recovery's waits, so a close or a newer recovery leaves no timer behind.
   private recoveryAbort: AbortController | null = null
@@ -1642,7 +1649,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
   editQueueItem(id: string, text: string): void {
     this.requireOpen()
     if (this.sentTexts.has(id)) this.sentTexts.set(id, text)
-    void this.sendInput({ type: "queued-run.edit", clientMessageId: id, text }).catch(
+    void this.sendQueueCommand({ type: "queued-run.edit", clientMessageId: id, text }).catch(
       (error: unknown) => {
         this.emitError("Failed to edit the queued Agent message", error)
       },
@@ -1651,7 +1658,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
 
   removeQueueItem(id: string): void {
     this.requireOpen()
-    void this.sendInput({ type: "queued-run.cancel", clientMessageId: id }).catch(
+    void this.sendQueueCommand({ type: "queued-run.cancel", clientMessageId: id }).catch(
       (error: unknown) => {
         this.emitError("Failed to remove the queued Agent message", error)
       },
@@ -1664,16 +1671,17 @@ class CoreAgentTaskSession implements AgentTaskSession {
 
   steerQueueItem(id: string): void {
     this.requireOpen()
-    void this.sendInput({ type: "queued-message.promote-to-steer", clientMessageId: id }).catch(
-      (error: unknown) => {
-        this.emitError("Failed to steer the queued Agent message", error)
-      },
-    )
+    void this.sendQueueCommand({
+      type: "queued-message.promote-to-steer",
+      clientMessageId: id,
+    }).catch((error: unknown) => {
+      this.emitError("Failed to steer the queued Agent message", error)
+    })
   }
 
   resumeQueue(): void {
     this.requireOpen()
-    void this.sendInput({ type: "queue.resume" }).catch((error: unknown) => {
+    void this.sendQueueCommand({ type: "queue.resume" }).catch((error: unknown) => {
       this.emitError("Failed to resume the Agent queue", error)
     })
   }
@@ -2210,18 +2218,21 @@ class CoreAgentTaskSession implements AgentTaskSession {
           return
         }
         this.connection = connection
+        this.channelRedialing = false
         this.connectedAt = Date.now()
         this.connectionReplays = replays
       })
       .finally(() => {
         this.connectionPromise = null
-        if (!decidesReplay) return
-        this.replayUndecided = false
-        if (openedWithoutReplay) this.heardWithGaps = true
-        const frames = this.framesBeforeReplay
-        this.framesBeforeReplay = []
-        if (!this.isClosed()) for (const frame of frames) this.handleEvent(frame)
-        if (dropBeforeReplay) this.handleDisconnect(dropBeforeReplay.error)
+        if (decidesReplay) {
+          this.replayUndecided = false
+          if (openedWithoutReplay) this.heardWithGaps = true
+          const frames = this.framesBeforeReplay
+          this.framesBeforeReplay = []
+          if (!this.isClosed()) for (const frame of frames) this.handleEvent(frame)
+          if (dropBeforeReplay) this.handleDisconnect(dropBeforeReplay.error)
+        }
+        this.settleChannelWaits()
       })
     return this.connectionPromise
   }
@@ -2269,6 +2280,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this.connectionReplays = false
     this.connectionAbort = null
     this.connectedAt = undefined
+    this.channelRedialing = false
     this.settleBoxStateWait()
     if (this.isClosed()) return
     // Unless the turn's recovery opens it again, nothing hears the box until the next send opens
@@ -2289,6 +2301,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     const generation = this.nextRecoveryGeneration()
     const recovery: Promise<void> = this.recoverTurn(generation, this.reconnects).finally(() => {
       if (this.recoveryPromise === recovery) this.recoveryPromise = null
+      this.settleChannelWaits()
     })
     this.recoveryPromise = recovery
   }
@@ -2299,6 +2312,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     const generation = this.nextRecoveryGeneration()
     const recovery: Promise<void> = this.recoverTurn(generation).finally(() => {
       if (this.recoveryPromise === recovery) this.recoveryPromise = null
+      this.settleChannelWaits()
     })
     this.recoveryPromise = recovery
   }
@@ -2469,6 +2483,46 @@ class CoreAgentTaskSession implements AgentTaskSession {
     return (await this.handOver(input)).admitted
   }
 
+  // A queue command only the box takes, clicked while the running turn's channel reconnects,
+  // waits for the channel instead of failing at once: refused, the dev clicked "send now" again
+  // and sent the message three more times (Crew). It goes out as before once the channel is back,
+  // and fails as before once the reconnect gives up.
+  private sendQueueCommand(input: AgentTaskInput): Promise<boolean> {
+    if (!this.queueCommandTail && !this.turnChannelReconnecting()) return this.sendInput(input)
+    const sent = (this.queueCommandTail ?? Promise.resolve())
+      .then(() => this.turnChannelBack())
+      .then(() => this.sendInput(input))
+    const tail = sent.catch(() => undefined)
+    this.queueCommandTail = tail
+    void tail.then(() => {
+      if (this.queueCommandTail === tail) this.queueCommandTail = null
+    })
+    return sent
+  }
+
+  // The running turn's channel is being got back: by the channel's own redial, or by the
+  // session's recovery, whose wait before reopening reaches 30 s.
+  private turnChannelReconnecting(): boolean {
+    // A chat with no agent has no box: nothing it reopens ever takes the command.
+    if (!this._task?.agentId) return false
+    if (this.isClosed()) return false
+    if (this._status !== "streaming" && this._status !== "cancelled") return false
+    if (this.connection) return this.channelRedialing
+    return this.recoveryPromise !== null || this.connectionPromise !== null
+  }
+
+  private turnChannelBack(): Promise<void> {
+    if (!this.turnChannelReconnecting()) return Promise.resolve()
+    return new Promise((resolve) => this.channelWaiters.push(resolve))
+  }
+
+  private settleChannelWaits(): void {
+    if (this.channelWaiters.length === 0 || this.turnChannelReconnecting()) return
+    const waiters = this.channelWaiters
+    this.channelWaiters = []
+    for (const resolve of waiters) resolve()
+  }
+
   // Resolves once the input left this session; `admitted` then says whether the server took it.
   // Wrapped so that awaiting the hand-over does not also await the answer.
   private async handOver(
@@ -2558,7 +2612,13 @@ class CoreAgentTaskSession implements AgentTaskSession {
     }
     // The channel's own redial of a running turn is a new connection too. Not the hello: the
     // channel hands it over only after asking for the replay, which the box may answer first.
-    if (event.type === "channelReconnecting") this.expectBoxState()
+    if (event.type === "channelReconnecting") {
+      this.expectBoxState()
+      this.channelRedialing = true
+    } else if (event.type === "channelConnected") {
+      this.channelRedialing = false
+      this.settleChannelWaits()
+    }
     this.emit("raw", event)
     const payload = asObject(event.payload)
     const otherBox = this.noteHeard(event, payload)
@@ -3548,6 +3608,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       this.turnSequenceHigh = -1
     }
     this._status = status
+    this.settleChannelWaits()
     this.emit("statusChange", { status })
   }
 

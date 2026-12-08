@@ -540,6 +540,36 @@ describe("Crew 5: a drop while a turn runs", () => {
     expect(errors).not.toHaveBeenCalled()
   })
 
+  it("fails a queue command at once while the reconnect waits on a chat with no box", async () => {
+    const rows = [row("u1", "USER"), row("a1", "AGENT")]
+    const tasks = createTasks({ listMessages: copilotMessages(rows) })
+    const source = new FakeEventSource()
+    const live = box(source)
+    const session = manager(tasks, source).session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const errors: string[] = []
+    session.on("error", ({ error }) => errors.push(error))
+
+    session.send("hi")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    live.write("stepStart", turn)
+    live.drop(new Error("close 4409"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    // The second drop in a row waits 1 s; the command does not wait for it.
+    live.drop(new Error("close 4409"))
+    session.steerQueueItem("q-1")
+    await vi.waitFor(() =>
+      expect(errors).toEqual([
+        "Failed to steer the queued Agent message: The Agent queued-message.promote-to-steer was not sent: the box channel is not connected right now.",
+      ]),
+    )
+
+    expect(source.observers).toHaveLength(2)
+    expect(session.status).toBe("streaming")
+    await session.close()
+  })
+
   it("asks for the replay when a message sent while the reconnect waits reopens the channel", async () => {
     const rows = [row("u1", "USER"), row("a1", "AGENT")]
     const tasks = createTasks({ listMessages: copilotMessages(rows) })

@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+- Fixed: `steerQueueItem`, `removeQueueItem`, `editQueueItem` and `resumeQueue` called while a
+  turn runs and its channel reconnects (the channel's own redial, or the session's reopen and its
+  wait of up to 30 s) wait for the channel and go out on it, in the order they were called,
+  instead of failing at once with `the box channel is not connected right now`. A reconnect that
+  gives up, or a turn that ends during the wait, leaves that error as before; a session closed
+  during the wait sends nothing. With no turn running, or with the channel up, nothing changes.
+- Behavior change: the direct channel's redial emits `channelConnected` only once the new wire
+  takes input, so a command sent from a `channelConnected` listener goes out on it.
 - Fixed: a subagent still running whose spawn row is older than the page a reopen loads (F5 in
   a long turn) shows its card again. A box that sends `opening` on the reopen's `subagentUpdate`
   (the `toolCall` frame that spawned it and its `sequence`) gets that call into `history` as the
