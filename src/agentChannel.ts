@@ -615,7 +615,9 @@ export class AgentDirectChannel implements AgentTaskEventSource {
     if (!link?.wire) return null
     if (input.type !== "message") return link.wire.interrupt(input)
     // A box that predates sealed turns would drop the field and run the turn open, so the message
-    // waits for the hello that says the box seals it, and never falls back to the Copilot.
+    // waits for the hello that says the box seals it, and never falls back to the Copilot. An open
+    // message sent during that wait, the few milliseconds between the socket opening and the
+    // hello, goes out ahead of it; the box queues whichever comes second, so neither runs open.
     if (input.sealed && link.sealedTurns !== true) {
       return this.sendSealed(taskId, link, input, clientMessageId)
     }

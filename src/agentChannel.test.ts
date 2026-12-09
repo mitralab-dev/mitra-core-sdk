@@ -3612,7 +3612,7 @@ describe("Agent sealed turn", () => {
     expect(tasks.sendInput).not.toHaveBeenCalled()
   })
 
-  it("sends sealed while a turn runs to the box, which queues it behind that turn", async () => {
+  it("sends sealed to the box while a turn runs, never to the Copilot", async () => {
     const tasks = createTasks(offer())
     const { session } = open(tasks)
 
