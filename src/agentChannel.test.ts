@@ -3427,6 +3427,54 @@ describe("Agent queue commands while the running turn's channel reconnects", () 
     session.close()
   })
 
+  // The reopen's replay arrives before its open settles: the frames it holds end the wait.
+  async function reopenReplaying(frames: (socket: FakeWebSocket) => void) {
+    vi.useFakeTimers()
+    const tasks = createTasks(offer(BOX_URL, 3))
+    const { session, errors } = await runningTurn(tasks)
+    FakeWebSocket.last().drop(4409)
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2))
+    await vi.advanceTimersByTimeAsync(0)
+    FakeWebSocket.handshake = "hang"
+    FakeWebSocket.last().drop(4409)
+    session.steerQueueItem("q-1")
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(3))
+    const socket = FakeWebSocket.last()
+    socket.readyState = 1
+    socket.onopen?.({})
+    frames(socket)
+    await vi.advanceTimersByTimeAsync(0)
+    return { session, errors, socket, tasks }
+  }
+  const notSent =
+    "Failed to steer the queued Agent message: The Agent queued-message.promote-to-steer was not sent: the box channel is not connected right now."
+
+  it("fails a command waiting for the channel when the same box's replay ends its turn", async () => {
+    const { session, errors, socket, tasks } = await reopenReplaying((socket) => {
+      socket.receive("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-1" } }, 5)
+    })
+
+    await vi.waitFor(() => expect(errors).toEqual([notSent]))
+    expect(session.status).toBe("idle")
+    expect(commandsOf(socket)).toEqual([])
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+    session.close()
+  })
+
+  it("fails a command waiting for the channel, not sending it into the turn the replay opens next", async () => {
+    const { session, errors, socket, tasks } = await reopenReplaying((socket) => {
+      socket.receive("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-1" } }, 5)
+      socket.receive("stepStart", { lifecycle: { turnId: "turn-2", clientMessageId: "cm-x" } }, 6)
+    })
+
+    await vi.waitFor(() => expect(errors).toEqual([notSent]))
+    expect(session.status).toBe("streaming")
+    expect(commandsOf(socket)).toEqual([])
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+    session.close()
+  })
+
   it("sends fifth a command clicked on channelConnected while the four before it still wait", async () => {
     vi.useFakeTimers()
     const tasks = createTasks(offer(BOX_URL, 3))

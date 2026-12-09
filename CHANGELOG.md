@@ -33,7 +33,9 @@ wait for a reconnecting channel, and the turn event carries `backgroundAfter` an
   place, with no second card, and keeps the box's state when the Copilot had not recorded it
   yet. The card stays ahead of the rows until its row comes: through a `loadOlder` that does not
   reach it, and through a reread that does not reach the history while its subagent has not
-  ended. Cards of several subagents follow the box's order. A box without `opening`, or a call
+  ended. A reopen that reaches another box (a `hello` on another log) drops the cards opened on
+  the previous one, with a `historyLoaded`, and keeps the ones the new box's state opens. Cards
+  of several subagents follow the box's order. A box without `opening`, or a call
   without `itemId`, leaves `history` as before.
 - Behavior change: a tool call heard live whose row a later `loadOlder` brings keeps the
   subagent state the session heard when the Copilot had not recorded it yet (the rule the reread

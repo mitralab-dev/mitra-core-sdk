@@ -1108,6 +1108,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
   // Queue commands clicked while the running turn's channel reconnects wait for it here, chained
   // so they reach the box in the order they were clicked.
   private queueCommandTail: Promise<unknown> | null = null
+  private turnsEnded = 0
   private channelWaiters: (() => void)[] = []
   private recoveryGeneration = 0
   // Cancels the running recovery's waits, so a close or a newer recovery leaves no timer behind.
@@ -2487,11 +2488,21 @@ class CoreAgentTaskSession implements AgentTaskSession {
   // waits for the channel instead of failing at once: refused, the dev clicked "send now" again
   // and sent the message three more times (Crew). It goes out as before once the channel is back,
   // and fails as before once the reconnect gives up.
+  // The turn it was clicked in is kept: a turn that ended during the wait (the replay may carry
+  // its terminal and the next turn's start) fails it, or it would reach that next turn.
   private sendQueueCommand(input: AgentTaskInput): Promise<boolean> {
     if (!this.queueCommandTail && !this.turnChannelReconnecting()) return this.sendInput(input)
+    const turn = this.turnsEnded
     const sent = (this.queueCommandTail ?? Promise.resolve())
       .then(() => this.turnChannelBack())
-      .then(() => this.sendInput(input))
+      .then(() => {
+        if (this.turnsEnded !== turn) {
+          throw new Error(
+            `The Agent ${input.type} was not sent: the box channel is not connected right now.`,
+          )
+        }
+        return this.sendInput(input)
+      })
     const tail = sent.catch(() => undefined)
     this.queueCommandTail = tail
     void tail.then(() => {
@@ -2622,6 +2633,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this.emit("raw", event)
     const payload = asObject(event.payload)
     const otherBox = this.noteHeard(event, payload)
+    if (otherBox) this.dropSpawnsAhead()
     // Counted before any check that skips a line this session already applied: the box's state
     // after a reopen repeats them.
     if (event.type === "messageQueued") this.noteReportedQueued(payload)
@@ -3421,6 +3433,17 @@ class CoreAgentTaskSession implements AgentTaskSession {
     return this._history.filter((item) => this.isSpawnAhead(item))
   }
 
+  // The cards a reopen opened are the previous log's: a box on another log never ends their
+  // subagents, so a reread would keep them running ahead of its rows. The new box's state, which
+  // follows its `hello`, opens its own.
+  private dropSpawnsAhead(): void {
+    if (this.spawnsAhead.size === 0) return
+    const before = this._history.length
+    this._history = this._history.filter((item) => !this.isSpawnAhead(item))
+    this.spawnsAhead.clear()
+    if (this._history.length !== before) this.emit("historyLoaded", { history: this.history })
+  }
+
   // A card leaves the set once its row took its place or a reread dropped it.
   private forgetSpawnsAhead(): void {
     for (const toolId of this.spawnsAhead) {
@@ -3601,6 +3624,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
   private setStatus(status: AgentTaskSessionStatus): void {
     if (this._status === status) return
     if (status !== "streaming" && status !== "cancelled") {
+      if (this._status === "streaming" || this._status === "cancelled") this.turnsEnded += 1
       this.openingAwaitsStart = false
       this.endedPollsWithoutRow = 0
       this.turnIds.clear()

@@ -2734,6 +2734,41 @@ describe("Agent older history", () => {
         session.close()
       })
 
+      it("drops the card of the previous log when the reopen reaches another box, keeping the new box's", async () => {
+        const { session, source, current } = openPastSpawn(undefined, () => olderPage([], 2))
+        await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+        source.emit(runningStart)
+        source.emit(subagentUpdate("running", 20))
+
+        current.page = olderPage([boxRow("r12", 12), boxRow("r11", 11)], 2)
+        const read = reread(session)
+        source.disconnect(new Error("network"), 0)
+        await read
+        expect(session.history.map((item) => item.id)).toEqual(["live:tool:tool-sub", "r11", "r12"])
+
+        // The reopen reached a box whose log starts over: its state names only its own subagent.
+        source.emit(event("hello", { threadId: "thread-2", lastSequence: 3 }))
+        source.emit({
+          ...event("subagentUpdate", {
+            toolId: "tool-b",
+            subagentId: "sub-b",
+            status: "running",
+            opening: {
+              sequence: 2,
+              messageId: "q",
+              toolCall: { ...toolCall, toolId: "tool-b", itemId: "tool-b" },
+            },
+          }),
+          sequence: 3,
+        })
+        expect(session.status).toBe("idle")
+        expect(session.history.map((item) => item.id)).toEqual(["live:tool:tool-b", "r11", "r12"])
+
+        await session.loadOlder()
+        expect(tools(session).map((item) => item.id)).toEqual(["live:tool:tool-b"])
+        session.close()
+      })
+
       it("leaves a spawn heard live without opening at the end, as before", async () => {
         const { session, source, current } = openPastSpawn([], () => olderPage([], 2))
         await vi.waitFor(() => expect(source.observers).toHaveLength(1))
