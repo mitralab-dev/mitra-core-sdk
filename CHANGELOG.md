@@ -2,6 +2,45 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.3.14
+
+This release carries the Crew reopen fixes and the end of the turn with the background work left:
+the card of a subagent still running is back after a reload (mitra-sandbox#906), the queue commands
+wait for a reconnecting channel, and the turn event carries `backgroundAfter` and `wakeId` (#171).
+
+- `AgentTurnEndedEvent` gains the optional `backgroundAfter`: how many pieces of background work
+  (a subagent, a command) still run when the turn ends, 0 when none, null when the box did not
+  say (an end no box closed). The end of the turn the box opens when that work finishes carries
+  the updated count. `AgentTurnStartedEvent` has it null, and a `mitra-functions` that predates it
+  leaves it out of both; `isAgentTurnEvent` does not look at it.
+- `AgentTurnEvent` gains the optional `wakeId`, on the start and the end: the wake-up that
+  opened the turn when the box opened it by itself (background work finished or the provider woke
+  it), null on a turn a message opened. A `mitra-functions` that predates it leaves it out;
+  `isAgentTurnEvent` does not look at it.
+- Fixed: `steerQueueItem`, `removeQueueItem`, `editQueueItem` and `resumeQueue` called while a
+  turn runs and its channel reconnects (the channel's own redial, or the session's reopen and its
+  wait of up to 30 s) wait for the channel and go out on it, in the order they were called,
+  instead of failing at once with `the box channel is not connected right now`. A reconnect that
+  gives up, or a turn that ends during the wait, leaves that error as before; a session closed
+  during the wait sends nothing. With no turn running, or with the channel up, nothing changes.
+- Behavior change: the direct channel's redial emits `channelConnected` only once the new wire
+  takes input, so a command sent from a `channelConnected` listener goes out on it.
+- Fixed: a subagent still running whose spawn row is older than the page a reopen loads (F5 in
+  a long turn) shows its card again. A box that sends `opening` on the reopen's `subagentUpdate`
+  (the `toolCall` frame that spawned it and its `sequence`) gets that call into `history` as the
+  live frame would make it, under a `live:` id, ahead of the oldest row loaded and with the
+  `subagent` state, and the session emits `historyLoaded`. The row `loadOlder` brings takes its
+  place, with no second card, and keeps the box's state when the Copilot had not recorded it
+  yet. The card stays ahead of the rows until its row comes: through a `loadOlder` that does not
+  reach it, and through a reread that does not reach the history while its subagent has not
+  ended. A reopen that reaches another box (a `hello` on another log) drops the cards opened on
+  the previous one, with a `historyLoaded`, and keeps the ones the new box's state opens. Cards
+  of several subagents follow the box's order. A box without `opening`, or a call
+  without `itemId`, leaves `history` as before.
+- Behavior change: a tool call heard live whose row a later `loadOlder` brings keeps the
+  subagent state the session heard when the Copilot had not recorded it yet (the rule the reread
+  already used), instead of the row's older one.
+
 ## 0.3.13
 
 This release carries the chat resilience for the Crew: the queue arrives with the session's open
