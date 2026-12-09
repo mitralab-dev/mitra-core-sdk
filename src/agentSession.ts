@@ -45,6 +45,12 @@ const MAX_RECONNECT_DELAY_MS = 30_000
 // for it after this and goes on as it did before the frame existed.
 const BOX_STATE_TIMEOUT_MS = 2_000
 
+function neverSentError(): Error {
+  return new Error(
+    "Agent prompt was never sent: the session closed while it waited for the network.",
+  )
+}
+
 // What an open waiting on the box's state never holds: the open itself has no deadline, and a
 // message's `delivery` clock, an error and a declined channel are told when they happen.
 function passesHold(event: string, payload: unknown): boolean {
@@ -613,7 +619,23 @@ export interface AgentTaskSessionManagerOptions {
    * `delayed`. 20 s by default: past a cold box, whose channel takes 5 to 10 s to open.
    */
   deliveryDelayMs?: number
+  /**
+   * Keeps a message whose request got no response at all (`fetch` rejected with a `TypeError`:
+   * the network is down) before it reached the server, instead of failing it. Called once for
+   * each message that hits such a failure, it returns that message's pace: called after every
+   * such failure, with the task id and the error, it resolves true when the message should try
+   * again and false to give up, which fails it as before. The signal aborts when the session
+   * closes. Without it the message fails at the first such failure. The task's creation is not
+   * asked again: the server may have created it, and a second create would be a second chat.
+   */
+  retryUnanswered?: () => AgentUnansweredRetry
 }
+
+/** One message's pace of retries; see `retryUnanswered`. */
+export type AgentUnansweredRetry = (
+  failure: { taskId: string; error: unknown },
+  signal: AbortSignal,
+) => Promise<boolean>
 
 interface TurnWaiter {
   promise: Promise<AgentTurnResult>
@@ -1032,6 +1054,7 @@ export function createAgentTaskSessionManager(
         eventSource: options.eventSource,
         channel,
         deliveryDelayMs: options.deliveryDelayMs ?? DELIVERY_DELAY_MS,
+        retryUnanswered: options.retryUnanswered,
         onTaskId: (taskId, value) => sessions.set(taskId, value),
         onClose: (taskId, value) => {
           if (sessions.get(taskId) === value) sessions.delete(taskId)
@@ -1055,6 +1078,7 @@ interface SessionDependencies {
   eventSource: AgentTaskEventSource
   channel: AgentDirectChannel
   deliveryDelayMs: number
+  retryUnanswered: (() => AgentUnansweredRetry) | undefined
   onTaskId(taskId: string, session: CoreAgentTaskSession): void
   onClose(taskId: string, session: CoreAgentTaskSession): void
 }
@@ -1193,6 +1217,11 @@ class CoreAgentTaskSession implements AgentTaskSession {
     string,
     { timer: ReturnType<typeof setTimeout> | undefined; delayed: boolean }
   >()
+  // Ends the waits of messages kept for the network.
+  private readonly closing = new AbortController()
+  // The waiter of the message waiting on the pace now: a close rejects it as never sent, not as a
+  // message that went out.
+  private unansweredWaiter: TurnWaiter | undefined
 
   constructor(
     private readonly options: AgentTaskSessionOptions,
@@ -1721,12 +1750,14 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this.cancelTimer = null
     this.connectionAbort?.abort()
     this.connectionAbort = null
+    this.closing.abort()
     this.connection?.close()
     this.connection = null
     this.settleBoxStateWait()
     this.nextRecoveryGeneration()
     for (const delivery of this.deliveries.values()) clearTimeout(delivery.timer)
     this.deliveries.clear()
+    this.unansweredWaiter?.reject(neverSentError())
     const closedError = new Error("Agent task session is closed.")
     this.activeWaiter?.reject(closedError)
     this.activeWaiter = undefined
@@ -1873,13 +1904,15 @@ class CoreAgentTaskSession implements AgentTaskSession {
     await this.ensureTask()
     const input = messageInput(prompt, options)
     if (this.isClosed()) return this.handOverAfterClose(input, clientMessageId, waiter)
-    // A cold box takes 5 to 10 s to open the channel, and a page that navigates away closes the
-    // session in the meantime (conversation 73183). The close aborts the opening.
-    await this.reopenChannel().catch((error: unknown) => {
-      if (!this.isClosed()) throw error
-    })
-    if (this.isClosed()) return this.handOverAfterClose(input, clientMessageId, waiter)
-    await this.captureTurnBaseline()
+    await this.untilAnswered(async () => {
+      // A cold box takes 5 to 10 s to open the channel, and a page that navigates away closes the
+      // session in the meantime (conversation 73183). The close aborts the opening.
+      await this.reopenChannel().catch((error: unknown) => {
+        if (!this.isClosed()) throw error
+      })
+      if (this.isClosed()) return
+      await this.captureTurnBaseline()
+    }, waiter)
     if (this.isClosed()) return this.handOverAfterClose(input, clientMessageId, waiter)
     // A box turn started while the channel opened (the replay of a chat another tab runs): the
     // message goes behind it, as one typed during it does, and that turn was announced already.
@@ -1991,7 +2024,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       // `close()` already rejected it as not sent; going out now would run what the caller was
       // told failed.
       if (this.isClosed()) throw new Error("Agent task session is closed.")
-      await this.prepareSend()
+      await this.prepareSend(waiter)
       if (this.isClosed()) throw new Error("Agent task session is closed.")
       return this.handOver(input, steered.clientMessageId, true)
     })
@@ -2578,12 +2611,48 @@ class CoreAgentTaskSession implements AgentTaskSession {
     return { admitted: Promise.resolve(true), direct: false }
   }
 
-  private async prepareSend(): Promise<void> {
+  private async prepareSend(waiter?: TurnWaiter): Promise<void> {
     if (this.openingPromise && !(await this.openingPromise)) {
       throw new Error("Agent task session could not be opened.")
     }
     await this.ensureTask()
-    if (!this.isClosed()) await this.reopenChannel()
+    await this.untilAnswered(async () => {
+      if (!this.isClosed()) await this.reopenChannel()
+    }, waiter)
+  }
+
+  // What a message needs before it leaves (the channel, the turn's baseline) is asked again on
+  // the concrete SDK's pace when the request got no response, so the message waits for the
+  // network instead of failing; the ones sent after it wait their turn behind it. Not the task's
+  // creation: with no idempotency key, a create that reached the server and lost its response
+  // would make a second chat. A close during the wait sends nothing: with no network, one last
+  // try would fail too, or be held by the concrete SDK for a session nobody hears.
+  private async untilAnswered(step: () => Promise<void>, waiter?: TurnWaiter): Promise<void> {
+    let retry: AgentUnansweredRetry | undefined
+    for (;;) {
+      try {
+        await step()
+        return
+      } catch (error) {
+        const pace = this.dependencies.retryUnanswered
+        if (!pace || !(error instanceof TypeError) || !this._taskId) throw error
+        retry ??= pace()
+        let again = false
+        if (!this.isClosed()) {
+          this.unansweredWaiter = waiter
+          try {
+            again = await retry({ taskId: this._taskId, error }, this.closing.signal)
+          } catch (paceError) {
+            // A pace that rejects on the close's abort still ends as never sent below.
+            if (!this.isClosed()) throw paceError
+          } finally {
+            this.unansweredWaiter = undefined
+          }
+        }
+        if (this.isClosed()) throw neverSentError()
+        if (!again) throw error
+      }
+    }
   }
 
   // After an idle drop the box may have run turns nobody heard: reread the history and replay
@@ -2606,6 +2675,9 @@ class CoreAgentTaskSession implements AgentTaskSession {
     try {
       await this.loadHistory(this.historyLimit === undefined ? {} : { limit: this.historyLimit })
     } catch (error) {
+      // With no network the channel would fail right after: the message waits and reads again,
+      // instead of an error on every try.
+      if (error instanceof TypeError && this.dependencies.retryUnanswered) throw error
       if (!this.isClosed()) this.emitError("Failed to reread Agent history", error)
       return
     }

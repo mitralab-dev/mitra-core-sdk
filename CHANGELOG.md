@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.3.15
+
+This release carries the message that waits for the network instead of failing when a step before
+it got no response (#175).
+
+- `createAgentTaskSessionManager` takes the optional `retryUnanswered`, with the new
+  `AgentUnansweredRetry` type: a message whose channel open, history read or turn baseline read
+  got no response at all (`fetch` rejected with a `TypeError`) is kept and those steps are asked
+  again on the pace it gives, instead of failing; it goes out once when the network answers, and
+  the messages sent after it keep their order behind it. A close during the wait sends nothing
+  and rejects its `sendAndWait` with `never sent`, also when the pace rejects on the close's
+  abort. The task's creation is not asked again: the server may have created the task with the
+  response lost, and a second create would be a second chat, so a create that got no response
+  fails the message as before. An error the server answered still fails the message at once.
+  Without the option nothing changes.
+
 ## 0.3.14
 
 This release carries the Crew reopen fixes and the end of the turn with the background work left:
