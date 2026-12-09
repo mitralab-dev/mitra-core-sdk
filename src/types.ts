@@ -1401,6 +1401,13 @@ export type AgentTaskInput =
        */
       mode?: "queue" | "steer"
       /**
+       * Text from outside the chat, such as another agent's answer: the box runs its turn without
+       * writes, network or web search, keeping only the Mitra MCP. Only a box that announces
+       * `sealedTurns` on its hello takes it; the Copilot does not carry it, so the session and
+       * `sendInput` refuse it with `SEALED_TURN_UNSUPPORTED` instead of running the turn open.
+       */
+      sealed?: boolean
+      /**
        * The id the box echoes on the frames that take the message (`stepStart`, `steer`,
        * `messageQueued`) and the history item of the question carries. The session sends the one
        * `send` returned, to the box and to the Copilot, which keeps it and hands it to the box.

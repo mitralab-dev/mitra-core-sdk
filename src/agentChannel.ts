@@ -5,7 +5,7 @@ import type {
   AgentTaskEventObserver,
   AgentTaskEventSource,
 } from "./agentSession"
-import { AgentTaskTurnError } from "./agentTurnError"
+import { AgentTaskTurnError, SEALED_TURN_UNSUPPORTED } from "./agentTurnError"
 import type { AgentTasksModule } from "./modules/agentTasks"
 import type { AgentTaskChannel, AgentTaskEvent, AgentTaskInput } from "./types"
 
@@ -174,6 +174,13 @@ interface DirectLink {
   turnId: string | undefined
   /** Oldest first: the box admits the messages of a chat one at a time, in the order sent. */
   admissions: PendingAdmission[]
+  /**
+   * Whether the box on the current wire said on its hello that it seals a turn. Undefined until
+   * that hello arrives: the wire resolves on open, before the box says anything.
+   */
+  sealedTurns: boolean | undefined
+  /** Sealed messages sent before the hello, woken by it or by the close. */
+  helloWaiters: Array<() => void>
 }
 
 let clientMessageSequence = 0
@@ -265,6 +272,13 @@ export function isChannelHostAllowed(candidate: string, apiUrl?: string): boolea
 function boxAddress(wsUrl: string): string {
   const url = new URL(wsUrl)
   return `${url.origin}${url.pathname}`
+}
+
+function sealedRefusal(reason: string): AgentTaskTurnError {
+  return new AgentTaskTurnError(
+    `The sealed Agent message was not sent: ${reason}`,
+    SEALED_TURN_UNSUPPORTED,
+  )
 }
 
 function helloOf(event: AgentTaskEvent): BoxHello | undefined {
@@ -600,6 +614,11 @@ export class AgentDirectChannel implements AgentTaskEventSource {
     const link = this.links.get(taskId)
     if (!link?.wire) return null
     if (input.type !== "message") return link.wire.interrupt(input)
+    // A box that predates sealed turns would drop the field and run the turn open, so the message
+    // waits for the hello that says the box seals it, and never falls back to the Copilot.
+    if (input.sealed && link.sealedTurns !== true) {
+      return this.sendSealed(taskId, input, clientMessageId)
+    }
     // A message sent while a turn runs is not held back: the box takes it into that turn, so
     // several can wait for the box at once, each answered by its own `stepStart`.
     const messageId = clientMessageId ?? newClientMessageId()
@@ -644,6 +663,47 @@ export class AgentDirectChannel implements AgentTaskEventSource {
       return null
     }
     return admitted
+  }
+
+  /**
+   * Resolves once the box on the chat's wire said on its hello that it seals a turn, and rejects
+   * with `SEALED_TURN_UNSUPPORTED` when it said otherwise, said nothing in time or there is no
+   * wire. The session asks before it opens the turn of a sealed message, so a refusal never
+   * lands on a turn that another message already opened.
+   */
+  async sealable(taskId: string): Promise<void> {
+    const found = this.links.get(taskId)
+    if (!found?.wire) throw sealedRefusal("the box channel is not connected right now.")
+    const link = found
+    if (link.sealedTurns === undefined) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(wake, CONNECT_TIMEOUT_MS)
+        function wake() {
+          clearTimeout(timer)
+          link.helloWaiters = link.helloWaiters.filter((waiter) => waiter !== wake)
+          resolve()
+        }
+        link.helloWaiters.push(wake)
+      })
+    }
+    if (link.sealedTurns !== true) {
+      throw sealedRefusal(
+        link.sealedTurns === false
+          ? "the Agent box does not announce sealed turns."
+          : "the Agent box did not say whether it seals a turn.",
+      )
+    }
+  }
+
+  private async sendSealed(
+    taskId: string,
+    input: AgentTaskInput,
+    clientMessageId?: string,
+  ): Promise<boolean> {
+    await this.sealable(taskId)
+    const sent = this.send(taskId, input, clientMessageId)
+    if (!sent) throw sealedRefusal("the box channel is not connected right now.")
+    return sent
   }
 
   /** `websocket` needs a socket; `http` needs fetch; `auto` prefers the socket. */
@@ -714,7 +774,17 @@ export class AgentDirectChannel implements AgentTaskEventSource {
     signal?: AbortSignal,
     historyCursor?: AgentHistoryCursor,
   ): Promise<ReplayingConnection> {
-    const link: DirectLink = { wire: null, inTurn: false, turnId: undefined, admissions: [] }
+    const link: DirectLink = {
+      wire: null,
+      inTurn: false,
+      turnId: undefined,
+      admissions: [],
+      sealedTurns: undefined,
+      helloWaiters: [],
+    }
+    const wakeHelloWaiters = () => {
+      for (const wake of [...link.helloWaiters]) wake()
+    }
     let box = boxAddress(channel.wsUrl)
     let thread: string | undefined
     const otherLog =
@@ -736,6 +806,10 @@ export class AgentDirectChannel implements AgentTaskEventSource {
     const onFrame = (frame: AgentTaskEvent) => {
       const hello = helloOf(frame)
       if (hello) thread = hello.threadId
+      if (frame.type === "hello") {
+        link.sealedTurns = asObject(frame.payload)?.sealedTurns === true
+        wakeHelloWaiters()
+      }
       const event =
         hello && boxLog !== undefined
           ? { ...frame, payload: { ...asObject(frame.payload), boxLog } }
@@ -762,6 +836,8 @@ export class AgentDirectChannel implements AgentTaskEventSource {
     }
     const onLost = (error: Error, code?: number) => {
       link.wire = null
+      // The redial may reach another box, which says on its own hello whether it seals a turn.
+      link.sealedTurns = undefined
       if (abort.signal.aborted) return
       // A message the box has not answered yet keeps the redial even after a turn ended: the box
       // may have opened its turn, and only the replay shows that.
@@ -849,6 +925,7 @@ export class AgentDirectChannel implements AgentTaskEventSource {
         abort.abort()
         link.wire?.close()
         link.wire = null
+        wakeHelloWaiters()
         const closed = new Error("The Agent session closed before the box confirmed the turn.")
         for (const pending of link.admissions) pending.fail(closed)
         if (this.links.get(taskId) === link) this.links.delete(taskId)
@@ -996,6 +1073,8 @@ export class AgentDirectChannel implements AgentTaskEventSource {
       await renew()
       close = await this.readEvents(fetch, eventsUrl(), options)
     }
+    // The box whose hello the stream carries, which is the one that said whether it seals a turn.
+    const heardBox = boxAddress(current.wsUrl)
 
     const postOnce = (input: AgentTaskInput) =>
       fetch(boxRoute(current.wsUrl, "messages"), {
@@ -1007,12 +1086,25 @@ export class AgentDirectChannel implements AgentTaskEventSource {
       })
     // A 401 or 403 that names an `error_code` is the box refusing the turn, which a fresh
     // grant would not change: it is answered once, as it is. Only one without a code renews.
+    //
+    // A sealed message goes only to the box the stream heard, and is never repeated after a
+    // renewal: the fresh channel may name another box, whose hello nobody read, and behind the dev
+    // proxy every box of a chat has the same address, so not even an equal one proves it.
     const post = async (input: AgentTaskInput | BoxMessage) => {
+      const sealed = input.type === "message" && input.sealed === true
+      if (sealed && boxAddress(current.wsUrl) !== heardBox) {
+        throw sealedRefusal("the box channel moved to a box that did not say it seals a turn.")
+      }
       const response = await postOnce(input)
       if (!isGrantRejection(response.status)) return response
       const body = await response.json().catch(() => null)
       if (errorCodeOf(body) !== undefined) return withBody(response, body)
       await renew()
+      if (sealed) {
+        throw sealedRefusal(
+          "the box channel was renewed, and a sealed message is not repeated on it.",
+        )
+      }
       return postOnce(input)
     }
     return {
@@ -1050,7 +1142,9 @@ export class AgentDirectChannel implements AgentTaskEventSource {
             // A request the network lost may still have been admitted: its `stepStart` on the
             // stream, or the admission timeout, settles it then. A rejected grant that could not
             // be renewed means the message never reached the box.
-            if (error instanceof ChannelRenewalError) admission.fail(error)
+            if (error instanceof ChannelRenewalError || error instanceof AgentTaskTurnError) {
+              admission.fail(error)
+            }
           },
         )
         return true
