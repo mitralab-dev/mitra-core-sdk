@@ -163,7 +163,8 @@ export interface AgentSendOptions {
    * again. It goes only to a box that announces `sealedTurns` on its hello. Without the box
    * channel (a box still booting, the Copilot's path) or with a box that does not announce it, the
    * message is refused with `AgentTaskTurnError` code `SEALED_TURN_UNSUPPORTED` and never runs
-   * open. With a turn running, the box queues it behind that turn instead of steering it in.
+   * open. A message never steers across the seal: sealed during an open turn, or open during a
+   * sealed turn, the box queues it behind that turn; sealed into a sealed turn it follows `mode`.
    */
   sealed?: boolean
   /**
@@ -1896,6 +1897,17 @@ class CoreAgentTaskSession implements AgentTaskSession {
     // message goes behind it, as one typed during it does, and that turn was announced already.
     if (this._status === "streaming" || this._status === "cancelled") {
       return this.sendBehindRunningTurn(input, clientMessageId, handedOver, waiter)
+    }
+    // Asked before the turn opens: a message sent while the box's hello is awaited waits behind
+    // this one, and a refusal here leaves it to open a turn of its own instead of failing with it.
+    if (input.type === "message" && input.sealed) {
+      try {
+        await this.dependencies.channel.sealable(this._taskId!)
+      } catch (error) {
+        this.settleSteers(() => undefined)
+        throw error
+      }
+      if (this.isClosed()) return this.handOverAfterClose(input, clientMessageId, waiter)
     }
     this._content = ""
     this.recoveryUsed = false

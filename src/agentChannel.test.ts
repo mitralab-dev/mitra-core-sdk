@@ -3683,6 +3683,82 @@ describe("Agent sealed turn", () => {
     session.close()
   })
 
+  it.each([
+    ["another box", OTHER_BOX_URL],
+    ["the same address", FRESH_BOX_URL],
+  ])("never repeats a sealed POST after a grant renewal that names %s", async (_name, renewed) => {
+    const box = new FakeBoxHttp()
+    box.answers.push({ status: 401 })
+    const channel = vi
+      .fn<NonNullable<AgentTasksModule["channel"]>>()
+      .mockResolvedValueOnce({ wsUrl: BOX_URL, lastSequence: 0 })
+      .mockResolvedValue({ wsUrl: renewed, lastSequence: 0 })
+    const tasks = createTasks(channel)
+    const { session } = open(tasks, { fetch: box.fetch, transport: "http" })
+
+    const sealed = session.sendAndWait("Answer from another agent", { sealed: true })
+    await vi.waitFor(() => expect(box.eventUrls).toHaveLength(1))
+    box.push("hello", { ...HELLO, sealedTurns: true })
+
+    const error = await refusal(sealed)
+    expect(error.code).toBe("SEALED_TURN_UNSUPPORTED")
+    expect(box.posts).toHaveLength(1)
+    expect(tasks.channel).toHaveBeenCalledTimes(2)
+    session.close()
+  })
+
+  it("refuses sealed without a POST once a renewal moved the channel to another box", async () => {
+    const box = new FakeBoxHttp()
+    box.answers.push({ status: 401 })
+    const channel = vi
+      .fn<NonNullable<AgentTasksModule["channel"]>>()
+      .mockResolvedValueOnce({ wsUrl: BOX_URL, lastSequence: 0 })
+      .mockResolvedValue({ wsUrl: OTHER_BOX_URL, lastSequence: 0 })
+    const tasks = createTasks(channel)
+    const { session } = open(tasks, { fetch: box.fetch, transport: "http" })
+
+    session.send("Normal question")
+    await vi.waitFor(() => expect(box.posts).toHaveLength(2))
+    box.push("hello", { ...HELLO, sealedTurns: true })
+    box.push("stepStart", { lifecycle: { turnId: "turn-1" } }, 1)
+    box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-1" } }, 2)
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    const error = await refusal(session.sendAndWait("Answer from another agent", { sealed: true }))
+    expect(error.code).toBe("SEALED_TURN_UNSUPPORTED")
+    expect(box.posts).toHaveLength(2)
+    session.close()
+  })
+
+  it("fails only the sealed message when the hello refuses it, not one sent while it waited", async () => {
+    const tasks = createTasks(offer())
+    const { session } = open(tasks)
+
+    const sealed = session.sendAndWait("Answer from another agent", { sealed: true })
+    const normal = session.sendAndWait("Normal question")
+    await vi.waitFor(() => expect(FakeWebSocket.last().readyState).toBe(1))
+    const socket = FakeWebSocket.last()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(socket.sent).toEqual([])
+
+    socket.receive("hello", HELLO)
+    expect((await refusal(sealed)).code).toBe("SEALED_TURN_UNSUPPORTED")
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(1))
+    const sent = socket.sent[0] as { content: string; clientMessageId: string; sealed?: boolean }
+    expect(sent.content).toBe("Normal question")
+    expect(sent.sealed).toBeUndefined()
+
+    socket.receive(
+      "stepStart",
+      { lifecycle: { turnId: "turn-1", clientMessageId: sent.clientMessageId } },
+      1,
+    )
+    socket.receive("textDelta", { text: "Answered", lifecycle: { turnId: "turn-1" } })
+    socket.receive("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-1" } }, 2)
+    await expect(normal).resolves.toMatchObject({ content: "Answered", reason: "endTurn" })
+    session.close()
+  })
+
   it("refuses sealed on the Copilot's REST input without a request", async () => {
     const request = vi.fn(async () => undefined)
     const tasks = createAgentTasksModule({ request: request as Transport["request"] })
