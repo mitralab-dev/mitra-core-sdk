@@ -2,7 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
-## Unreleased
+## 0.3.14
+
+This release carries the Crew reopen fixes and the end of the turn with the background work left:
+the card of a subagent still running is back after a reload (mitra-sandbox#906), the queue commands
+wait for a reconnecting channel, and the turn event carries `backgroundAfter` and `wakeId` (#171).
 
 - `AgentTurnEndedEvent` gains the optional `backgroundAfter`: how many pieces of background work
   (a subagent, a command) still run when the turn ends, 0 when none, null when the box did not
