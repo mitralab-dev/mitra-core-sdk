@@ -613,7 +613,22 @@ export interface AgentTaskSessionManagerOptions {
    * `delayed`. 20 s by default: past a cold box, whose channel takes 5 to 10 s to open.
    */
   deliveryDelayMs?: number
+  /**
+   * Keeps a message whose request got no response at all (`fetch` rejected with a `TypeError`:
+   * the network is down) before it reached the server, instead of failing it. Called once for
+   * each message that hits such a failure, it returns that message's pace: called after every
+   * such failure, with the task id (null before the task exists) and the error, it resolves true
+   * when the message should try again and false to give up, which fails it as before. The signal
+   * aborts when the session closes. Without it the message fails at the first such failure.
+   */
+  retryUnanswered?: () => AgentUnansweredRetry
 }
+
+/** One message's pace of retries; see `retryUnanswered`. */
+export type AgentUnansweredRetry = (
+  failure: { taskId: string | null; error: unknown },
+  signal: AbortSignal,
+) => Promise<boolean>
 
 interface TurnWaiter {
   promise: Promise<AgentTurnResult>
@@ -1032,6 +1047,7 @@ export function createAgentTaskSessionManager(
         eventSource: options.eventSource,
         channel,
         deliveryDelayMs: options.deliveryDelayMs ?? DELIVERY_DELAY_MS,
+        retryUnanswered: options.retryUnanswered,
         onTaskId: (taskId, value) => sessions.set(taskId, value),
         onClose: (taskId, value) => {
           if (sessions.get(taskId) === value) sessions.delete(taskId)
@@ -1055,6 +1071,7 @@ interface SessionDependencies {
   eventSource: AgentTaskEventSource
   channel: AgentDirectChannel
   deliveryDelayMs: number
+  retryUnanswered: (() => AgentUnansweredRetry) | undefined
   onTaskId(taskId: string, session: CoreAgentTaskSession): void
   onClose(taskId: string, session: CoreAgentTaskSession): void
 }
@@ -1193,6 +1210,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
     string,
     { timer: ReturnType<typeof setTimeout> | undefined; delayed: boolean }
   >()
+  // Ends the waits of messages kept for the network.
+  private readonly closing = new AbortController()
 
   constructor(
     private readonly options: AgentTaskSessionOptions,
@@ -1721,6 +1740,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this.cancelTimer = null
     this.connectionAbort?.abort()
     this.connectionAbort = null
+    this.closing.abort()
     this.connection?.close()
     this.connection = null
     this.settleBoxStateWait()
@@ -1870,16 +1890,18 @@ class CoreAgentTaskSession implements AgentTaskSession {
     // A waiter that gave up on `timeoutMs` or `signal` only stopped waiting: the message still
     // goes out and the session follows its turn, as it does after the turn started.
     if (this.isClosed() && !this._taskId) return false
-    await this.ensureTask()
     const input = messageInput(prompt, options)
-    if (this.isClosed()) return this.handOverAfterClose(input, clientMessageId, waiter)
-    // A cold box takes 5 to 10 s to open the channel, and a page that navigates away closes the
-    // session in the meantime (conversation 73183). The close aborts the opening.
-    await this.reopenChannel().catch((error: unknown) => {
-      if (!this.isClosed()) throw error
+    await this.untilAnswered(async () => {
+      await this.ensureTask()
+      if (this.isClosed()) return
+      // A cold box takes 5 to 10 s to open the channel, and a page that navigates away closes the
+      // session in the meantime (conversation 73183). The close aborts the opening.
+      await this.reopenChannel().catch((error: unknown) => {
+        if (!this.isClosed()) throw error
+      })
+      if (this.isClosed()) return
+      await this.captureTurnBaseline()
     })
-    if (this.isClosed()) return this.handOverAfterClose(input, clientMessageId, waiter)
-    await this.captureTurnBaseline()
     if (this.isClosed()) return this.handOverAfterClose(input, clientMessageId, waiter)
     // A box turn started while the channel opened (the replay of a chat another tab runs): the
     // message goes behind it, as one typed during it does, and that turn was announced already.
@@ -2134,6 +2156,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
     const createOptions = this.options
     if (this.createPromise) return this.createPromise
     this.createPromise = (async () => {
+      // Asked again after a create that got no response (`retryUnanswered`): that one may have
+      // reached the server and left an empty task, accepted over failing the message.
       const task = await this.dependencies.tasks.create({
         agentType: createOptions.agentType,
         ...(createOptions.title ? { title: createOptions.title } : {}),
@@ -2582,8 +2606,37 @@ class CoreAgentTaskSession implements AgentTaskSession {
     if (this.openingPromise && !(await this.openingPromise)) {
       throw new Error("Agent task session could not be opened.")
     }
-    await this.ensureTask()
-    if (!this.isClosed()) await this.reopenChannel()
+    await this.untilAnswered(async () => {
+      await this.ensureTask()
+      if (!this.isClosed()) await this.reopenChannel()
+    })
+  }
+
+  // What a message needs before it leaves (the task, the channel, the turn's baseline) is asked
+  // again on the concrete SDK's pace when the request got no response, so the message waits for
+  // the network instead of failing; the ones sent after it wait their turn behind it. A close
+  // during the wait sends nothing: with no network, one last try would fail too, or be held by
+  // the concrete SDK for a session nobody hears.
+  private async untilAnswered(step: () => Promise<void>): Promise<void> {
+    let retry: AgentUnansweredRetry | undefined
+    for (;;) {
+      try {
+        await step()
+        return
+      } catch (error) {
+        const pace = this.dependencies.retryUnanswered
+        if (!pace || !(error instanceof TypeError)) throw error
+        retry ??= pace()
+        const again =
+          !this.isClosed() && (await retry({ taskId: this._taskId, error }, this.closing.signal))
+        if (this.isClosed()) {
+          throw new Error(
+            "Agent prompt was never sent: the session closed while it waited for the network.",
+          )
+        }
+        if (!again) throw error
+      }
+    }
   }
 
   // After an idle drop the box may have run turns nobody heard: reread the history and replay
@@ -2606,6 +2659,9 @@ class CoreAgentTaskSession implements AgentTaskSession {
     try {
       await this.loadHistory(this.historyLimit === undefined ? {} : { limit: this.historyLimit })
     } catch (error) {
+      // With no network the channel would fail right after: the message waits and reads again,
+      // instead of an error on every try.
+      if (error instanceof TypeError && this.dependencies.retryUnanswered) throw error
       if (!this.isClosed()) this.emitError("Failed to reread Agent history", error)
       return
     }

@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+- `createAgentTaskSessionManager` takes the optional `retryUnanswered`, with the new
+  `AgentUnansweredRetry` type: a message whose task creation, channel open, history read or turn
+  baseline read got no response at all (`fetch` rejected with a `TypeError`) is kept and those
+  steps are asked again on the pace it gives, instead of failing; it goes out once when the
+  network answers, and the messages sent after it keep their order behind it. A close during the
+  wait sends nothing and rejects its `sendAndWait` with `never sent`. An error the server answered
+  still fails the message at once. Without the option nothing changes.
+
 ## 0.3.14
 
 This release carries the Crew reopen fixes and the end of the turn with the background work left:
