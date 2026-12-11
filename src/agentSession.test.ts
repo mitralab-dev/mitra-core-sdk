@@ -2482,6 +2482,366 @@ describe("Agent older history", () => {
       expect(session.history.map((item) => item.id)).toEqual(["r1", "r2", "r3", "live:user:cm-n"])
     })
   })
+
+  // Crew, F5: a subagent still running whose spawn row is older than the page the reopen loads.
+  describe("a running subagent whose spawn is older than the loaded page", () => {
+    const boxRow = (id: string, sequence: number, extra: Partial<AgentMessage> = {}) => ({
+      ...message(id, "AGENT", id, "REASONING"),
+      sequence,
+      boxLog: 0,
+      itemId: `item-${id}`,
+      ...extra,
+    })
+    const question = boxRow("q", 1, { sender: "USER", type: "TEXT" })
+    const spawnRow = (status: string) => ({
+      ...boxRow("spawn", 2, { type: "TOOL_USE", itemId: "tool-sub" }),
+      content: JSON.stringify({ name: "Task", title: "Explorer", toolId: "tool-sub", input: {} }),
+      subagent: { toolId: "tool-sub", subagentId: "sub-1", status },
+    })
+    const toolCall = {
+      toolId: "tool-sub",
+      itemId: "tool-sub",
+      name: "Task",
+      title: "Explorer",
+      input: {},
+      lifecycle: { turnId: "turn-1" },
+    }
+    const opening = { sequence: 2, messageId: "q", toolCall }
+    const subagentUpdate = (status: string, sequence: number, withOpening = true) => ({
+      ...event("subagentUpdate", {
+        toolId: "tool-sub",
+        subagentId: "sub-1",
+        status,
+        ...(withOpening ? { opening } : {}),
+      }),
+      sequence,
+    })
+
+    // The open's reads back find nothing (the turn is longer than them); `loadOlder` afterwards
+    // brings the spawn and the question.
+    // `before` answers the reads after the open: by default the spawn and its question.
+    function openPastSpawn(
+      newest: AgentMessage[] = [boxRow("r9", 9), boxRow("r8", 8)],
+      before: (id: string) => Page<AgentMessage> = () => olderPage([spawnRow("running"), question]),
+    ) {
+      const tasks = createTasks()
+      const source = new FakeEventSource()
+      const current = { page: olderPage(newest, 2) }
+      tasks.listMessages.mockImplementation(async (_taskId, query) => {
+        if (!query?.before) return current.page
+        return source.observers.length > 0 ? before(query.before) : olderPage([], 2)
+      })
+      const session = createAgentTaskSessionManager({ tasks, eventSource: source }).session({
+        taskId: "task-1",
+        transport: "http",
+      })
+      return { session, source, current }
+    }
+
+    const tools = (session: AgentTaskSession) =>
+      session.history.filter((item) => item.kind === "tool")
+
+    it("opens the card ahead of the page with the state the box reported", async () => {
+      const { session, source } = openPastSpawn()
+      await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+      const loaded = vi.fn()
+      const heard: string[] = []
+      session.on("historyLoaded", () => heard.push("historyLoaded"))
+      session.on("historyLoaded", loaded)
+      session.on("subagent", () => heard.push("subagent"))
+
+      source.emit(subagentUpdate("waiting", 20))
+
+      expect(session.history.map((item) => item.id)).toEqual(["live:tool:tool-sub", "r8", "r9"])
+      expect(session.history[0]).toMatchObject({
+        kind: "tool",
+        sequence: 2,
+        itemId: "tool-sub",
+        tool: { toolId: "tool-sub", title: "Explorer", phase: "call" },
+        subagent: { toolId: "tool-sub", subagentId: "sub-1", status: "waiting" },
+      })
+      expect(heard).toEqual(["historyLoaded", "subagent"])
+      expect(loaded).toHaveBeenCalledWith({ history: session.history })
+      expect(session.hasOlder).toBe(true)
+    })
+
+    it("swaps the card for the spawn row loadOlder brings, keeping the newer state", async () => {
+      const { session, source } = openPastSpawn()
+      await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+      source.emit(subagentUpdate("waiting", 20))
+
+      const older = await session.loadOlder()
+
+      expect(session.history.map((item) => item.id)).toEqual(["q", "spawn", "r8", "r9"])
+      expect(tools(session)).toHaveLength(1)
+      expect(tools(session)[0]).toMatchObject({ subagent: { status: "waiting" } })
+      expect(older[1]).toBe(session.history[1])
+    })
+
+    it("takes the spawn row's state when the Copilot recorded past the frame", async () => {
+      const { session, source } = openPastSpawn()
+      await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+      // The box's state repeats the line that said it last, which the Copilot already has.
+      source.emit(subagentUpdate("waiting", 5))
+
+      await session.loadOlder()
+
+      expect(session.history.map((item) => item.id)).toEqual(["q", "spawn", "r8", "r9"])
+      expect(tools(session)[0]).toMatchObject({ subagent: { status: "running" } })
+    })
+
+    it("updates the card with the updates that come live after it", async () => {
+      const { session, source } = openPastSpawn()
+      await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+      source.emit(subagentUpdate("running", 20))
+      const loaded = vi.fn()
+      session.on("historyLoaded", loaded)
+
+      source.emit(subagentUpdate("completed", 21, false))
+
+      expect(tools(session)).toHaveLength(1)
+      expect(session.history[0]).toMatchObject({
+        id: "live:tool:tool-sub",
+        subagent: { status: "completed" },
+      })
+      expect(loaded).not.toHaveBeenCalled()
+
+      await session.loadOlder()
+      expect(tools(session)).toEqual([
+        expect.objectContaining({
+          id: "spawn",
+          subagent: expect.objectContaining({ status: "completed" }),
+        }),
+      ])
+    })
+
+    it("leaves the history as it was for a box that sends no opening", async () => {
+      const { session, source } = openPastSpawn()
+      await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+      const loaded = vi.fn()
+      session.on("historyLoaded", loaded)
+
+      source.emit(subagentUpdate("running", 20, false))
+
+      expect(session.history.map((item) => item.id)).toEqual(["r8", "r9"])
+      expect(session.subagents).toEqual([expect.objectContaining({ status: "running" })])
+      expect(loaded).not.toHaveBeenCalled()
+    })
+
+    it("writes on the spawn row the page already has", async () => {
+      const { session, source } = openPastSpawn([boxRow("r9", 9), spawnRow("running")])
+      await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+      const loaded = vi.fn()
+      session.on("historyLoaded", loaded)
+
+      source.emit(subagentUpdate("waiting", 20))
+
+      expect(session.history.map((item) => item.id)).toEqual(["spawn", "r9"])
+      expect(session.history[0]).toMatchObject({ subagent: { status: "waiting" } })
+      expect(loaded).not.toHaveBeenCalled()
+    })
+
+    it("keeps the card ahead of the rows a loadOlder brings without its row", async () => {
+      const second = boxRow("q2", 6, { sender: "USER", type: "TEXT" })
+      const { session, source } = openPastSpawn(undefined, (id) =>
+        id === "r8"
+          ? olderPage([boxRow("r7", 7), second], 2)
+          : olderPage([spawnRow("running"), question]),
+      )
+      await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+      source.emit(subagentUpdate("waiting", 20))
+
+      const first = await session.loadOlder()
+      expect(first.map((item) => item.id)).toEqual(["q2", "r7"])
+      expect(session.history.map((item) => item.id)).toEqual([
+        "live:tool:tool-sub",
+        "q2",
+        "r7",
+        "r8",
+        "r9",
+      ])
+
+      await session.loadOlder()
+      expect(session.history.map((item) => item.id)).toEqual(["q", "spawn", "q2", "r7", "r8", "r9"])
+      expect(tools(session)).toEqual([
+        expect.objectContaining({ subagent: expect.objectContaining({ status: "waiting" }) }),
+      ])
+    })
+
+    it("puts the cards of two subagents in the box's order", async () => {
+      const { session, source } = openPastSpawn()
+      await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+      const other = {
+        ...event("subagentUpdate", {
+          toolId: "tool-b",
+          subagentId: "sub-b",
+          status: "running",
+          opening: {
+            sequence: 4,
+            messageId: "q",
+            toolCall: { ...toolCall, toolId: "tool-b", itemId: "tool-b" },
+          },
+        }),
+        sequence: 21,
+      }
+      source.emit(other)
+      source.emit(subagentUpdate("running", 20))
+
+      expect(session.history.map((item) => item.id)).toEqual([
+        "live:tool:tool-sub",
+        "live:tool:tool-b",
+        "r8",
+        "r9",
+      ])
+    })
+
+    it("opens no card for a call without its item id", async () => {
+      const { session, source } = openPastSpawn()
+      await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+      const withoutItem = { ...toolCall, itemId: undefined }
+      source.emit({
+        ...event("subagentUpdate", {
+          toolId: "tool-sub",
+          subagentId: "sub-1",
+          status: "running",
+          opening: { ...opening, toolCall: withoutItem },
+        }),
+        sequence: 20,
+      })
+
+      expect(session.history.map((item) => item.id)).toEqual(["r8", "r9"])
+    })
+
+    describe("on a reread that does not reach the history", () => {
+      const runningStart = {
+        ...event("stepStart", { lifecycle: { turnId: "turn-1" } }),
+        sequence: 10,
+      }
+      const reread = (session: AgentTaskSession) =>
+        new Promise<void>((resolve) => {
+          const off = session.on("historyLoaded", () => {
+            off()
+            resolve()
+          })
+        })
+
+      it("keeps the card of a subagent still running ahead of the new page", async () => {
+        const { session, source, current } = openPastSpawn(undefined, () => olderPage([], 2))
+        await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+        source.emit(runningStart)
+        source.emit(subagentUpdate("running", 20))
+
+        current.page = olderPage([boxRow("r12", 12), boxRow("r11", 11)], 2)
+        const read = reread(session)
+        source.disconnect(new Error("network"), 0)
+        await read
+        // The box's state on the reopen repeats the line already applied.
+        source.emit(subagentUpdate("running", 20))
+
+        expect(session.history.map((item) => item.id)).toEqual(["live:tool:tool-sub", "r11", "r12"])
+        expect(session.history[0]).toMatchObject({ subagent: { status: "running" } })
+        session.close()
+      })
+
+      it("drops the card of a subagent that ended", async () => {
+        const { session, source, current } = openPastSpawn(undefined, () => olderPage([], 2))
+        await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+        source.emit(runningStart)
+        source.emit(subagentUpdate("running", 20))
+        source.emit(subagentUpdate("completed", 21, false))
+
+        current.page = olderPage([boxRow("r12", 12), boxRow("r11", 11)], 2)
+        const read = reread(session)
+        source.disconnect(new Error("network"), 0)
+        await read
+
+        expect(session.history.map((item) => item.id)).toEqual(["r11", "r12"])
+        session.close()
+      })
+
+      it("drops the card of the previous log when the reopen reaches another box, keeping the new box's", async () => {
+        const { session, source, current } = openPastSpawn(undefined, () => olderPage([], 2))
+        await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+        source.emit(runningStart)
+        source.emit(subagentUpdate("running", 20))
+
+        current.page = olderPage([boxRow("r12", 12), boxRow("r11", 11)], 2)
+        const read = reread(session)
+        source.disconnect(new Error("network"), 0)
+        await read
+        expect(session.history.map((item) => item.id)).toEqual(["live:tool:tool-sub", "r11", "r12"])
+
+        // The reopen reached a box whose log starts over: its state names only its own subagent.
+        source.emit(event("hello", { threadId: "thread-2", lastSequence: 3 }))
+        source.emit({
+          ...event("subagentUpdate", {
+            toolId: "tool-b",
+            subagentId: "sub-b",
+            status: "running",
+            opening: {
+              sequence: 2,
+              messageId: "q",
+              toolCall: { ...toolCall, toolId: "tool-b", itemId: "tool-b" },
+            },
+          }),
+          sequence: 3,
+        })
+        expect(session.status).toBe("idle")
+        expect(session.history.map((item) => item.id)).toEqual(["live:tool:tool-b", "r11", "r12"])
+
+        await session.loadOlder()
+        expect(tools(session).map((item) => item.id)).toEqual(["live:tool:tool-b"])
+        session.close()
+      })
+
+      it("leaves a spawn heard live without opening at the end, as before", async () => {
+        const { session, source, current } = openPastSpawn([], () => olderPage([], 2))
+        await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+        source.emit(runningStart)
+        source.emit({ ...event("toolCall", toolCall), sequence: 11 })
+        source.emit(subagentUpdate("running", 12, false))
+        expect(session.history.map((item) => item.id)).toEqual(["live:tool:tool-sub"])
+
+        current.page = olderPage([boxRow("r9", 9), boxRow("r8", 8)], 2)
+        const read = reread(session)
+        source.disconnect(new Error("network"), 0)
+        await read
+
+        expect(session.history.map((item) => item.id)).toEqual(["r8", "r9", "live:tool:tool-sub"])
+        session.close()
+      })
+    })
+
+    it("opens the cards ahead of the live pieces of a history with no row", async () => {
+      const { session, source } = openPastSpawn([], () => olderPage([], 2))
+      await vi.waitFor(() => expect(source.observers).toHaveLength(1))
+      source.emit({ ...event("stepStart", { lifecycle: { turnId: "turn-1" } }), sequence: 10 })
+      source.emit({
+        ...event("toolCall", { ...toolCall, toolId: "tool-live", itemId: "tool-live" }),
+        sequence: 11,
+      })
+      source.emit(subagentUpdate("running", 20))
+      source.emit({
+        ...event("subagentUpdate", {
+          toolId: "tool-b",
+          subagentId: "sub-b",
+          status: "running",
+          opening: {
+            sequence: 4,
+            messageId: "q",
+            toolCall: { ...toolCall, toolId: "tool-b", itemId: "tool-b" },
+          },
+        }),
+        sequence: 21,
+      })
+
+      expect(session.history.map((item) => item.id)).toEqual([
+        "live:tool:tool-sub",
+        "live:tool:tool-b",
+        "live:tool:tool-live",
+      ])
+    })
+  })
 })
 
 describe("Agent turn usage", () => {

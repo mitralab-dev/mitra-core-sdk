@@ -35,6 +35,7 @@ export type {
   AgentTimelineItemIdentity,
   AgentToolEvent,
   AgentTurnResult,
+  AgentUnansweredRetry,
   ExistingAgentTaskSessionOptions,
   NewAgentTaskSessionOptions,
 } from "./agentSession"

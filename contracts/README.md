@@ -24,6 +24,15 @@ publishes.
 
 ## Versions
 
+- `0.3.15` is the `0.3.14` parity surface with `retryUnanswered`, the message kept for the network
+  when a step before it got no response, which the parity cases do not cover. Same parity cases;
+  the version exists so a consumer pinning the package can pin a corpus with the same number.
+
+- `0.3.14` is the `0.3.13` parity surface with the provisional subagent card on a reopen, the
+  queue commands that wait for a reconnecting channel and `backgroundAfter` and `wakeId` on the
+  turn event, which the parity cases do not cover. Same parity cases; the version exists so a
+  consumer pinning the package can pin a corpus with the same number.
+
 - `0.3.13` is the `0.3.12` parity surface with the session's open that waits for the box's
   `stateSent`, the queue settled on a reopen, the channel reopened on every drop of a running turn
   and the history with the subagent's rows again, which the parity cases do not cover. Same parity

@@ -145,6 +145,9 @@ interface Wire {
 
 interface ReopenHandlers extends Pick<DialOptions, "onFrame" | "onLost"> {
   replayFrom(channel: AgentTaskChannel): number | ReplayAfterHello | undefined
+  // Takes the new wire before `channelConnected` goes out: a session that waits for that event
+  // to send a queue command finds the wire up.
+  onReopened(wire: Wire): void
 }
 
 type ReopenOutcome =
@@ -797,6 +800,10 @@ export class AgentDirectChannel implements AgentTaskEventSource {
       void this.redial(taskId, mode, error, abort.signal, observer, {
         onFrame,
         onLost,
+        onReopened: (wire) => {
+          link.wire = wire
+          for (const pending of link.admissions) pending.rearm()
+        },
         replayFrom: (next) => {
           boxLog = next.boxLog
           const decide = (hello: BoxHello | undefined) => {
@@ -833,10 +840,6 @@ export class AgentDirectChannel implements AgentTaskEventSource {
         // A message still waiting when the channel is gone for good fails out loud: the caller
         // that fires and leaves must not take a lost message for a sent one.
         if (outcome instanceof Error) for (const pending of link.admissions) pending.fail(outcome)
-        else if (outcome) {
-          link.wire = outcome
-          for (const pending of link.admissions) pending.rearm()
-        }
       })
     }
 
@@ -920,6 +923,7 @@ export class AgentDirectChannel implements AgentTaskEventSource {
         return null
       }
       if (outcome.kind === "wire") {
+        handlers.onReopened(outcome.wire)
         observer.onEvent(channelEvent("channelConnected", { attempt }))
         return outcome.wire
       }
