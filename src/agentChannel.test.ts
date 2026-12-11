@@ -967,6 +967,47 @@ describe("Agent direct channel over HTTP", () => {
     expect(inits).toEqual(["error", "error"])
   })
 
+  it("binds a workspace over the Copilot on an http session and settles it from the stream", async () => {
+    const box = new FakeBoxHttp()
+    const tasks = createTasks(offer(BOX_URL, 2))
+    const { session } = open(tasks, { fetch: box.fetch, transport: "http" })
+
+    const first = session.sendAndWait("Analyze")
+    await vi.waitFor(() => expect(box.posts).toHaveLength(1))
+    box.push("stepStart", { lifecycle: { turnId: "turn-1" } }, 3)
+    box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-1" } }, 4)
+    await first
+
+    let settled = false
+    const bound = session.sendAndWait("Bind it", { workspaceId: 42 }).finally(() => {
+      settled = true
+    })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    const body = tasks.sendInput.mock.calls[0]?.[1] as { clientMessageId?: string }
+    expect(body).toMatchObject({ content: "Bind it", workspaceId: 42 })
+    expect(box.posts).toHaveLength(1)
+    // Another tab's turn on the stream answers none of this message.
+    box.push("stepStart", { lifecycle: { turnId: "turn-x", clientMessageId: "other-tab" } }, 5)
+    box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-x" } }, 6)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(settled).toBe(false)
+
+    box.push(
+      "stepStart",
+      { lifecycle: { turnId: "turn-2", clientMessageId: body.clientMessageId } },
+      7,
+    )
+    box.push("textChunk", { text: "Bound", kind: "text", lifecycle: { turnId: "turn-2" } }, 8)
+    box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-2" } }, 9)
+    await expect(bound).resolves.toMatchObject({ content: "Bound", reason: "endTurn" })
+
+    session.send("Again", { workspaceId: 42 })
+    await vi.waitFor(() => expect(box.posts).toHaveLength(2))
+    expect(box.posts[1]?.body).toMatchObject({ content: "Again" })
+    expect(box.posts[1]?.body).not.toHaveProperty("workspaceId")
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
+  })
+
   it("takes HTTP on an auto session when the runtime has no WebSocket", async () => {
     vi.stubGlobal("WebSocket", undefined)
     const box = new FakeBoxHttp()
@@ -2767,6 +2808,177 @@ describe("Agent direct channel steering", () => {
       content: "Stop and say BANANA",
       clientMessageId: expect.any(String),
     })
+    session.close()
+  })
+
+  it("binds a workspace over the Copilot while the socket redials and then keeps the socket", async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal("fetch", undefined)
+    const tasks = createTasks(offer(BOX_URL, 3))
+    const { session } = open(tasks)
+    const idOf = (frame: unknown) => (frame as { clientMessageId?: string }).clientMessageId
+
+    const first = session.sendAndWait("List 40 animals")
+    await vi.waitFor(() => expect(FakeWebSocket.last().sent).toHaveLength(1))
+    const socket = FakeWebSocket.last()
+    socket.receive(
+      "stepStart",
+      { lifecycle: { turnId: "turn-1", clientMessageId: idOf(socket.sent[0]) } },
+      4,
+    )
+    await vi.waitFor(() => expect(session.status).toBe("streaming"))
+    socket.drop()
+
+    session.send("Also birds", { workspaceId: 42 })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    expect(tasks.sendInput.mock.calls[0]?.[1]).toMatchObject({
+      content: "Also birds",
+      workspaceId: 42,
+    })
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2))
+    const redialed = FakeWebSocket.last()
+    redialed.receive("stepFinish", { reason: "stop", lifecycle: { turnId: "turn-1" } }, 5)
+    await first
+
+    session.send("Now cats", { workspaceId: "42" })
+    await vi.waitFor(() =>
+      expect(
+        redialed.sent.filter((sent) => (sent as { type?: string }).type === "message"),
+      ).toHaveLength(1),
+    )
+    const sent = redialed.sent.find((frame) => (frame as { type?: string }).type === "message")
+    expect(sent).toMatchObject({ content: "Now cats" })
+    expect(sent).not.toHaveProperty("workspaceId")
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
+    session.close()
+  })
+
+  it("does not answer a bind sent during a turn with that turn when its echo comes past 35 s", async () => {
+    vi.useFakeTimers()
+    const tasks = createTasks(offer(BOX_URL, 3))
+    const { session } = open(tasks)
+    const idOf = (frame: unknown) => (frame as { clientMessageId?: string }).clientMessageId
+    const errors: unknown[] = []
+    session.on("error", (error) => errors.push(error))
+
+    const a = session.sendAndWait("List 40 animals")
+    await vi.waitFor(() => expect(FakeWebSocket.last().sent).toHaveLength(1))
+    const socket = FakeWebSocket.last()
+    socket.receive(
+      "stepStart",
+      { lifecycle: { turnId: "turn-1", clientMessageId: idOf(socket.sent[0]) } },
+      4,
+    )
+    await vi.waitFor(() => expect(session.status).toBe("streaming"))
+
+    let bSettled = false
+    const b = session.sendAndWait("Bind it", { workspaceId: 42 })
+    void b.then(
+      () => {
+        bSettled = true
+      },
+      () => {
+        bSettled = true
+      },
+    )
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    const bId = idOf(tasks.sendInput.mock.calls[0]?.[1])
+    await vi.advanceTimersByTimeAsync(36_000)
+
+    socket.receive("textDelta", { text: "Lions", lifecycle: { turnId: "turn-1" } })
+    socket.receive("stepFinish", { reason: "stop", lifecycle: { turnId: "turn-1" } }, 5)
+    await expect(a).resolves.toMatchObject({ content: "Lions" })
+    await vi.advanceTimersByTimeAsync(10)
+    expect(bSettled).toBe(false)
+    expect(errors).toEqual([])
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
+    expect(socket.sent).toHaveLength(1)
+
+    socket.receive("stepStart", { lifecycle: { turnId: "turn-2", clientMessageId: bId } }, 6)
+    socket.receive("textDelta", { text: "Bound", lifecycle: { turnId: "turn-2" } })
+    socket.receive("stepFinish", { reason: "stop", lifecycle: { turnId: "turn-2" } }, 7)
+    await expect(b).resolves.toMatchObject({ content: "Bound", reason: "stop" })
+    session.close()
+  })
+
+  it("rejects a held bind the box refuses after 35 s and lets the running turn end alone", async () => {
+    vi.useFakeTimers()
+    const tasks = createTasks(offer(BOX_URL, 3))
+    const { session } = open(tasks)
+    const idOf = (frame: unknown) => (frame as { clientMessageId?: string }).clientMessageId
+
+    const a = session.sendAndWait("List 40 animals")
+    await vi.waitFor(() => expect(FakeWebSocket.last().sent).toHaveLength(1))
+    const socket = FakeWebSocket.last()
+    socket.receive(
+      "stepStart",
+      { lifecycle: { turnId: "turn-1", clientMessageId: idOf(socket.sent[0]) } },
+      4,
+    )
+    await vi.waitFor(() => expect(session.status).toBe("streaming"))
+
+    const b = session.sendAndWait("Bind it", { workspaceId: 42 })
+    const bRejected = expect(b).rejects.toMatchObject({
+      name: "AgentTaskTurnError",
+      code: "NOT_ADMITTED",
+      message: "Not admitted",
+    })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    const bId = idOf(tasks.sendInput.mock.calls[0]?.[1])
+    await vi.advanceTimersByTimeAsync(36_000)
+
+    socket.receive("error", { code: "NOT_ADMITTED", message: "Not admitted", clientMessageId: bId })
+    await bRejected
+    expect(session.status).toBe("streaming")
+
+    socket.receive("textDelta", { text: "Lions", lifecycle: { turnId: "turn-1" } })
+    socket.receive("stepFinish", { reason: "stop", lifecycle: { turnId: "turn-1" } }, 5)
+    await expect(a).resolves.toMatchObject({ content: "Lions", reason: "stop" })
+    expect(session.status).toBe("idle")
+    expect((session as unknown as { isBusy(): boolean }).isBusy()).toBe(false)
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
+    expect(socket.sent).toHaveLength(1)
+    session.close()
+  })
+
+  it("does not fail a bind the Copilot took when the box never echoes it, nor send it again", async () => {
+    vi.useFakeTimers()
+    const tasks = createTasks(offer(BOX_URL, 3))
+    const { session } = open(tasks)
+    const idOf = (frame: unknown) => (frame as { clientMessageId?: string }).clientMessageId
+    const errors: unknown[] = []
+    session.on("error", (error) => errors.push(error))
+
+    const first = session.sendAndWait("List 40 animals")
+    await vi.waitFor(() => expect(FakeWebSocket.last().sent).toHaveLength(1))
+    const socket = FakeWebSocket.last()
+    socket.receive(
+      "stepStart",
+      { lifecycle: { turnId: "turn-1", clientMessageId: idOf(socket.sent[0]) } },
+      4,
+    )
+    socket.receive("stepFinish", { reason: "stop", lifecycle: { turnId: "turn-1" } }, 5)
+    await first
+
+    let failed: unknown
+    const bound = session.sendAndWait("Bind it", { workspaceId: 42 })
+    bound.catch((error: unknown) => {
+      failed = error
+    })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    const id = idOf(tasks.sendInput.mock.calls[0]?.[1])
+    await vi.advanceTimersByTimeAsync(36_000)
+
+    expect(failed).toBeUndefined()
+    expect(errors).toEqual([])
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
+    expect(socket.sent).toHaveLength(1)
+
+    socket.receive("stepStart", { lifecycle: { turnId: "turn-2", clientMessageId: id } }, 6)
+    socket.receive("textDelta", { text: "Late", lifecycle: { turnId: "turn-2" } })
+    socket.receive("stepFinish", { reason: "stop", lifecycle: { turnId: "turn-2" } }, 7)
+    await expect(bound).resolves.toMatchObject({ content: "Late", reason: "stop" })
     session.close()
   })
 

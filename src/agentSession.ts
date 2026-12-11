@@ -127,6 +127,12 @@ export interface NewAgentTaskSessionOptions {
   agentId?: string
   reasoningEffort?: string
   userId?: string
+  /**
+   * The workspace whose included AI pays for the chat (UUID for the new Mitra, positive integer for
+   * the old one). Omitted means the person's own rule. A chat on T3 can only be bound here, at
+   * creation: the Copilot refuses the bind by message for it (409).
+   */
+  workspaceId?: string | number
   /** Runtime the task is born on. Omitted means the Copilot server default. */
   runtime?: AgentTaskRuntime
   /** Credential scope the task resolves against. Omitted means the Copilot server default. */
@@ -156,6 +162,19 @@ export type AgentTaskSessionOptions = NewAgentTaskSessionOptions | ExistingAgent
 export interface AgentSendOptions {
   agentType?: string
   reasoningEffort?: string
+  /**
+   * The workspace whose included AI pays for the chat (UUID for the new Mitra, positive integer for
+   * the old one). The Copilot binds it to a chat that has none and refuses another one with 409.
+   * Binding by message works only on a runner chat that has not started: the Copilot answers 409
+   * for a T3 chat and for a chat that already has messages, and asking for the box channel may
+   * move a chat to T3. A T3 chat names its workspace at creation (`NewAgentTaskSessionOptions`).
+   * The box channel cannot carry it, so one this session does not know the chat is bound to goes
+   * over `POST /inputs` even with the channel up, and the box answers it on the channel. Until that
+   * answer every message of the session goes the same way; after it, the same workspace goes over
+   * the channel, without the field. A refusal is not remembered. It is sent whenever set, not only
+   * when truthy, so a bad value reaches the Copilot's 400; `null` counts as not set.
+   */
+  workspaceId?: string | number
   /**
    * With a turn running: with none, T3 decides as its composer does (into the running turn when the
    * provider takes a steer, in its queue otherwise); `steer` asks for the running turn, which T3
@@ -654,6 +673,11 @@ interface SteeredMessage {
   queued?: boolean
   /** The refusal the box sent naming this message, which its waiter rejects with. */
   refusal?: AgentTaskTurnError
+  /**
+   * Taken by the Copilot with no echo from the box in time: no admission waits for it any more,
+   * so a refusal naming it is the only end it gets.
+   */
+  held?: boolean
 }
 
 // A reading that does not parse is dropped, not surfaced as an error: the meter is a side
@@ -719,8 +743,28 @@ function messageInput(prompt: string, options: AgentSendOptions): AgentTaskInput
     content: prompt,
     ...(options.agentType ? { agentType: options.agentType } : {}),
     ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+    ...(options.workspaceId != null ? { workspaceId: options.workspaceId } : {}),
     ...(options.mode ? { mode: options.mode } : {}),
   }
+}
+
+// What the hand-over of an input says: taken, refused, or, for a message the Copilot took whose
+// echo from the box never came, held by the Copilot with no turn known yet.
+type Admission = boolean | "held"
+
+// `42` and `"42"` name the same workspace, as do a UUID's two cases. No trim: the Copilot refuses a
+// padded id, so `" 42"` must count as another workspace and reach that 400.
+function workspaceKeyOf(workspaceId: string | number): string {
+  return String(workspaceId).toLowerCase()
+}
+
+// The box admits a message through the Copilot with a frame of its own that has no workspace, so
+// the field stays off the socket instead of looking honored there (mitra-sandbox, agent-box-sidecar).
+function boxInputOf(input: AgentTaskInput): AgentTaskInput {
+  if (input.type !== "message" || !("workspaceId" in input)) return input
+  const boxInput = { ...input }
+  delete boxInput.workspaceId
+  return boxInput
 }
 
 function backgroundTasksOf(value: unknown): AgentBackgroundTask[] {
@@ -1086,6 +1130,11 @@ interface SessionDependencies {
 class CoreAgentTaskSession implements AgentTaskSession {
   private _taskId: string | null = null
   private _task: AgentTask | null = null
+  // The workspace this chat is known to be bound to: the one it was created with, or one the
+  // Copilot took over REST. A session opened by task id starts with none.
+  private boundWorkspaceId: string | undefined
+  // Messages handed to the Copilot with the channel up whose echo from the box has not come yet.
+  private pendingEchoes = 0
   private _status: AgentTaskSessionStatus = "opening"
   private _history: AgentTimelineItem[] = []
   private _content = ""
@@ -1285,6 +1334,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
     const sendOptions: AgentSendOptions = {
       ...(options.agentType ? { agentType: options.agentType } : {}),
       ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(options.workspaceId != null ? { workspaceId: options.workspaceId } : {}),
       ...(options.mode ? { mode: options.mode } : {}),
       ...(options.clientMessageId ? { clientMessageId: options.clientMessageId } : {}),
     }
@@ -1933,8 +1983,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
     this.emit("turnStart", {})
     this.openingMessageId = clientMessageId
     this.openingAwaitsStart = true
-    const { admitted, direct } = await this.handOver(input, this.openingMessageId)
-    if (!direct) this.openingAwaitsStart = false
+    const { admitted, echoed } = await this.handOver(input, this.openingMessageId)
+    if (!echoed) this.openingAwaitsStart = false
     handedOver()
     if (!(await admitted)) return false
     this.acceptOnce(clientMessageId)
@@ -1959,7 +2009,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       waiter?.reject(error)
       return false
     }
-    let taken: boolean
+    let taken: Admission
     try {
       const { admitted } = await this.handOver(input, clientMessageId, true)
       handedOver()
@@ -1974,7 +2024,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
         steered.refusal ?? new AgentTaskTurnError("The Agent box did not take the message."),
       )
     }
-    if (!steered.queued) this.steerTaken(steered)
+    if (taken === "held") this.holdSteer(steered)
+    else if (!steered.queued) this.steerTaken(steered)
     this.acceptOnce(clientMessageId)
     return true
   }
@@ -2044,7 +2095,8 @@ class CoreAgentTaskSession implements AgentTaskSession {
           return
         }
         // A box that does not echo the id is only heard here. A queued one is not in a turn yet.
-        if (!steered.queued) this.steerTaken(steered)
+        if (admitted === "held") this.holdSteer(steered)
+        else if (!steered.queued) this.steerTaken(steered)
         this.acceptOnce(steered.clientMessageId)
       })
       .catch((error: unknown) => {
@@ -2067,6 +2119,18 @@ class CoreAgentTaskSession implements AgentTaskSession {
     if (!this.strayedSteers.includes(steered)) return
     this.strayedSteers = this.strayedSteers.filter((pending) => pending !== steered)
     this.openTurnFor(steered.waiter)
+  }
+
+  // The Copilot holds the message and the box has not said where it went: not the running turn's
+  // until a frame names it, so that turn's end does not answer it. It waits as a queued one does,
+  // for the `steer`, `stepStart` or `messageQueued` that names it.
+  private holdSteer(steered: SteeredMessage): void {
+    if (steered.taken) return
+    steered.queued = true
+    steered.held = true
+    if (!this.steers.includes(steered)) return
+    this.steers = this.steers.filter((pending) => pending !== steered)
+    this.strayedSteers.push(steered)
   }
 
   private steerOpenedBy(lifecycle: Record<string, unknown> | null): void {
@@ -2175,11 +2239,15 @@ class CoreAgentTaskSession implements AgentTaskSession {
           ? { reasoningEffort: createOptions.reasoningEffort }
           : {}),
         ...(createOptions.userId ? { userId: createOptions.userId } : {}),
+        ...(createOptions.workspaceId != null ? { workspaceId: createOptions.workspaceId } : {}),
         ...(createOptions.runtime ? { runtime: createOptions.runtime } : {}),
         ...(createOptions.scope ? { scope: createOptions.scope } : {}),
       })
       this._task = task
       this._taskId = task.id
+      if (createOptions.workspaceId != null) {
+        this.boundWorkspaceId = workspaceKeyOf(createOptions.workspaceId)
+      }
       this.dependencies.onTaskId(task.id, this)
       this.emit("taskCreated", { task })
     })().finally(() => {
@@ -2514,7 +2582,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
 
   /** True once the server took the input; false when the box refused it on the stream. */
   private async sendInput(input: AgentTaskInput): Promise<boolean> {
-    return (await this.handOver(input)).admitted
+    return (await (await this.handOver(input)).admitted) !== false
   }
 
   // A queue command only the box takes, clicked while the running turn's channel reconnects,
@@ -2568,15 +2636,28 @@ class CoreAgentTaskSession implements AgentTaskSession {
   }
 
   // Resolves once the input left this session; `admitted` then says whether the server took it.
-  // Wrapped so that awaiting the hand-over does not also await the answer.
+  // Wrapped so that awaiting the hand-over does not also await the answer. `echoed` says the box
+  // answers it on the channel with its `clientMessageId`, as for a message sent there.
   private async handOver(
     input: AgentTaskInput,
     clientMessageId?: string,
     steering = false,
-  ): Promise<{ admitted: Promise<boolean>; direct: boolean }> {
+  ): Promise<{ admitted: Promise<Admission>; echoed: boolean }> {
     if (!this._taskId) throw new Error("Agent task has not been created.")
-    const direct = this.dependencies.channel.send(this._taskId, input, clientMessageId)
-    if (direct) return { admitted: direct, direct: true }
+    // A workspace the chat is not known to be bound to goes to the Copilot, which binds it or
+    // refuses it; the box would not take it there. The same one again keeps the socket.
+    const workspace =
+      input.type === "message" && input.workspaceId != null
+        ? workspaceKeyOf(input.workspaceId)
+        : undefined
+    const binds = workspace !== undefined && workspace !== this.boundWorkspaceId
+    // While a message sent that way still waits for the box, every message follows it there, so
+    // none on the socket can pass it.
+    const viaCopilot = binds || (input.type === "message" && this.pendingEchoes > 0)
+    const direct = viaCopilot
+      ? null
+      : this.dependencies.channel.send(this._taskId, boxInputOf(input), clientMessageId)
+    if (direct) return { admitted: direct, echoed: true }
     // Only the box knows T3's input requests and subagents; the Copilot would refuse the type.
     if (input.type === "runtime-request.respond") {
       throw new Error(
@@ -2593,22 +2674,63 @@ class CoreAgentTaskSession implements AgentTaskSession {
     // direct channel. It passes `mode` to the box too, and steers a message sent without one.
     const id = clientMessageId === undefined ? {} : { clientMessageId }
     const mode = input.type === "message" && input.mode ? { mode: input.mode } : {}
+    // Unlike the model, the workspace stays on a steer: it does not restart the live session, and
+    // the Copilot must see it to bind the chat or refuse another workspace.
+    const workspaceField =
+      input.type === "message" && input.workspaceId != null
+        ? { workspaceId: input.workspaceId }
+        : {}
     const rest: AgentTaskInput =
       input.type !== "message"
         ? input
         : steering && turnRunning
-          ? { type: "message", content: input.content, ...mode, ...id }
+          ? { type: "message", content: input.content, ...workspaceField, ...mode, ...id }
           : {
               type: "message",
               content: input.content,
               ...(input.agentType ? { agentType: input.agentType } : {}),
               ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+              ...workspaceField,
               ...mode,
               ...id,
             }
+    // Sent to the Copilot with the channel up: the box takes it from the Copilot and answers on the
+    // channel, so it waits for that frame as a direct send does.
+    const echo =
+      viaCopilot && clientMessageId !== undefined
+        ? this.dependencies.channel.awaitEcho(this._taskId, clientMessageId)
+        : null
+    // Counted before the POST, so a message sent while it is on its way already follows it.
+    if (echo) this.pendingEchoes += 1
     // A refusal the Copilot answers with an error status rejects here, and the caller reports it.
-    await this.dependencies.tasks.sendInput(this._taskId, rest)
-    return { admitted: Promise.resolve(true), direct: false }
+    try {
+      await this.dependencies.tasks.sendInput(this._taskId, rest)
+    } catch (error) {
+      if (echo) this.pendingEchoes -= 1
+      echo?.withdraw(error instanceof Error ? error : new Error(String(error)))
+      throw error
+    }
+    if (!echo) {
+      if (workspace !== undefined) this.boundWorkspaceId = workspace
+      return { admitted: Promise.resolve(true), echoed: false }
+    }
+    // The 202 comes once the Copilot bound the workspace and listed the message, before the box
+    // took it (mitra-copilot StreamRelayService.routeUserMessage). Until the box echoes it, every
+    // next message goes the same way, so none can pass this one on the socket. A missing echo is
+    // no failure, the Copilot holds the message, but no sign of where it went either: it is
+    // `held`, and only a frame naming it places it in a turn.
+    const admitted = echo.admitted.then(
+      (taken): Admission => {
+        this.pendingEchoes -= 1
+        if (taken && workspace !== undefined) this.boundWorkspaceId = workspace
+        return taken
+      },
+      (): Admission => {
+        this.pendingEchoes -= 1
+        return "held"
+      },
+    )
+    return { admitted, echoed: true }
   }
 
   private async prepareSend(waiter?: TurnWaiter): Promise<void> {
@@ -3102,6 +3224,13 @@ class CoreAgentTaskSession implements AgentTaskSession {
           (pending) => pending.clientMessageId === refused,
         )
         if (steered) steered.refusal = new AgentTaskTurnError(message, code)
+        // A held message has no admission left to hand the refusal to: it ends here, and the
+        // running turn, which is not its own, goes on.
+        if (steered?.held && !steered.taken) {
+          this.forgetSteer(steered)
+          this.deliveryEnded(steered.clientMessageId, "failed")
+          steered.waiter?.reject(steered.refusal)
+        }
         return false
       }
     } else if (!payload?.lifecycle && !this.dispatching && this.pendingSteers > 0) return false

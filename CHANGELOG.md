@@ -2,6 +2,30 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+- Added: `workspaceId?: string | number` in `NewAgentTaskSessionOptions`, `AgentSendOptions`,
+  `AgentTaskCreateInput` and the `message` input, for the workspace whose included AI pays for the
+  chat (a UUID for the new Mitra, a positive integer for the old one). The session sends it in the
+  `POST /api/v1/tasks` body and in the message to the Copilot (`POST /inputs`), also on a steer,
+  where `agentType` and `reasoningEffort` are dropped. The box channel does not take it to the
+  Copilot, so the session remembers the workspace the chat is bound to (the one it was created
+  with, or one the Copilot took): a message with another workspace, or the first one of a session
+  opened by `taskId`, goes over `POST /inputs` even with the box channel up and is followed by the
+  box's answer on the channel (its `clientMessageId` on `stepStart`, `steer` or `messageQueued`),
+  as a message sent there. Until that echo, every message of the session goes the same way, with
+  or without `workspaceId`, so none can pass it on the socket; after it, the same workspace goes
+  over the socket without the field. A message the Copilot took does not fail when the box never
+  echoes it, nor joins the running turn: it waits, as a queued one does, for a frame that names
+  it, and a box refusal naming it rejects it with `AgentTaskTurnError`, leaving that turn alone. A refusal (`400`, `403`, `409`) rejects that message as any input error does and is not remembered. The field is
+  sent whenever defined, not only when truthy, so a bad value reaches the Copilot's `400`; `null`
+  counts as absent. Sent with a turn running, the message follows the chat's model, as any message
+  that goes to the Copilot then. A message pushed over the Copilot while an echo is pending also
+  follows the chat's model when a turn runs. Binding by message works only on a runner chat that
+  has not started (the Copilot answers `409` for a T3 chat and for one with messages, and asking
+  for the box channel may move a chat to T3): a T3 chat names its workspace at creation. Nothing
+  changes for a caller that does not pass it.
+
 ## 0.3.15
 
 This release carries the message that waits for the network instead of failing when a step before
