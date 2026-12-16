@@ -1,6 +1,6 @@
 {
   "contract": "SDK-PARITY-001",
-  "current": "0.3.15",
+  "current": "0.3.16",
   "versions": [
     {
       "version": "0.1.0",
@@ -210,6 +210,11 @@
       "version": "0.3.15",
       "path": "v0.3.15/sdk-parity.json",
       "sha256": "721976c5b7e7333e85bc0495cc9dfc722fc010d059c6b60fc0673f918093f4ce"
+    },
+    {
+      "version": "0.3.16",
+      "path": "v0.3.16/sdk-parity.json",
+      "sha256": "e85e4f9aaeca0a1993808ca60fed0f0bb936b310354055b3fcfce7f2fd8cf4e4"
     }
   ]
 }

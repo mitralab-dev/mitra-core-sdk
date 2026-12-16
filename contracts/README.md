@@ -24,6 +24,11 @@ publishes.
 
 ## Versions
 
+- `0.3.16` is the `0.3.15` parity surface with `workspaceId` on the task creation and on the
+  message, for the workspace whose included AI pays for the chat, which the parity cases do not
+  cover. Same parity cases; the version exists so a consumer pinning the package can pin a corpus
+  with the same number.
+
 - `0.3.15` is the `0.3.14` parity surface with `retryUnanswered`, the message kept for the network
   when a step before it got no response, which the parity cases do not cover. Same parity cases;
   the version exists so a consumer pinning the package can pin a corpus with the same number.
