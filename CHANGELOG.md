@@ -2,7 +2,10 @@
 
 All notable changes to this project are documented in this file.
 
-## Unreleased
+## 0.3.16
+
+This release carries the included AI paid by a workspace: the chat names the workspace whose
+included AI pays for it.
 
 - Added: `workspaceId?: string | number` in `NewAgentTaskSessionOptions`, `AgentSendOptions`,
   `AgentTaskCreateInput` and the `message` input, for the workspace whose included AI pays for the
