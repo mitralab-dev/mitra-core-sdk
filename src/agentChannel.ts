@@ -603,6 +603,36 @@ export class AgentDirectChannel implements AgentTaskEventSource {
     // A message sent while a turn runs is not held back: the box takes it into that turn, so
     // several can wait for the box at once, each answered by its own `stepStart`.
     const messageId = clientMessageId ?? newClientMessageId()
+    const { admission, admitted } = this.admission(link, messageId)
+    if (!link.wire.message({ ...input, clientMessageId: messageId }, admission)) {
+      admission.settle(false)
+      return null
+    }
+    return admitted
+  }
+
+  /**
+   * Waits for the box to answer a message the session hands to the Copilot (`POST /inputs`) while
+   * the wire is up: the Copilot gives it to the box, which echoes its `clientMessageId` on the
+   * frame that takes it, as for one sent here. Answered as `send` answers. Null with no wire up,
+   * where nothing on this channel will hear it. `withdraw` drops the wait when the POST failed.
+   */
+  awaitEcho(
+    taskId: string,
+    clientMessageId: string,
+  ): { admitted: Promise<boolean>; withdraw(error: Error): void } | null {
+    const link = this.links.get(taskId)
+    if (!link?.wire) return null
+    const { admission, admitted } = this.admission(link, clientMessageId)
+    // A withdrawn wait is the POST's failure, which the caller reports; this copy has no reader.
+    admitted.catch(() => undefined)
+    return { admitted, withdraw: (error) => admission.fail(error) }
+  }
+
+  private admission(
+    link: DirectLink,
+    messageId: string,
+  ): { admission: PendingAdmission; admitted: Promise<boolean> } {
     let admission!: PendingAdmission
     const admitted = new Promise<boolean>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -639,11 +669,7 @@ export class AgentDirectChannel implements AgentTaskEventSource {
       arm()
     })
     link.admissions = [...link.admissions, admission]
-    if (!link.wire.message({ ...input, clientMessageId: messageId }, admission)) {
-      admission.settle(false)
-      return null
-    }
-    return admitted
+    return { admission, admitted }
   }
 
   /** `websocket` needs a socket; `http` needs fetch; `auto` prefers the socket. */
