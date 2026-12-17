@@ -274,6 +274,10 @@ function boxAddress(wsUrl: string): string {
   return `${url.origin}${url.pathname}`
 }
 
+function sealedProbeFailed(error: unknown): AgentTaskTurnError {
+  return sealedRefusal(`the renewed box channel could not be read (${errorMessage(error)}).`)
+}
+
 function sealedRefusal(reason: string): AgentTaskTurnError {
   return new AgentTaskTurnError(
     `The sealed Agent message was not sent: ${reason}`,
@@ -1091,19 +1095,63 @@ export class AgentDirectChannel implements AgentTaskEventSource {
       return url.toString()
     }
 
+    // The hello the stream carries names the thread it reads.
+    let heardHello: Record<string, unknown> | null = null
+    const streamOptions: DialOptions = {
+      ...options,
+      onFrame: (frame) => {
+        if (frame.type === "hello") heardHello = asObject(frame.payload)
+        options.onFrame(frame)
+      },
+    }
     let close: () => void
     try {
-      close = await this.readEvents(fetch, eventsUrl(), options)
+      close = await this.readEvents(fetch, eventsUrl(), streamOptions)
     } catch (error) {
       if (!(error instanceof GrantRejectedError)) throw error
       await renew()
-      close = await this.readEvents(fetch, eventsUrl(), options)
+      close = await this.readEvents(fetch, eventsUrl(), streamOptions)
     }
-    // The channel whose hello the stream carries, which is the one that said whether it seals a turn.
-    const heard = current
+    // The last channel known to reach the box the stream reads, which said whether it seals a turn.
+    let vouched = current
 
-    const postOnce = (input: AgentTaskInput) =>
-      fetch(boxRoute(current.wsUrl, "messages"), {
+    // A renewed channel may name another box, and behind the dev proxy every box of a chat has the
+    // same address. A sealed message goes on it only once a hello read on it says the box seals a
+    // turn and serves the stream's thread, so the turn it opens comes on the stream. The probe
+    // stream asks for no replay and closes on that hello; the stream and other messages are left
+    // alone. The admission clock stops meanwhile: the probe is not the box deciding the turn.
+    const vouch = async (admission?: PendingAdmission): Promise<AgentTaskChannel> => {
+      admission?.hold()
+      let candidate = current
+      let hello: Record<string, unknown> | null
+      try {
+        try {
+          hello = await this.probeHello(fetch, candidate, options.signal)
+        } catch (error) {
+          if (!(error instanceof GrantRejectedError)) throw error
+          await renew()
+          candidate = current
+          hello = await this.probeHello(fetch, candidate, options.signal)
+        }
+      } catch (error) {
+        throw sealedProbeFailed(error)
+      } finally {
+        admission?.rearm()
+      }
+      const sameThread = heardHello !== null && hello?.threadId === heardHello.threadId
+      if (!sameThread || hello?.sealedTurns !== true) {
+        throw sealedRefusal(
+          sameThread
+            ? "the box behind the renewed channel does not announce sealed turns."
+            : "the renewed channel does not reach the thread the stream reads.",
+        )
+      }
+      vouched = candidate
+      return candidate
+    }
+
+    const postTo = (channel: AgentTaskChannel, input: AgentTaskInput) =>
+      fetch(boxRoute(channel.wsUrl, "messages"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(input),
@@ -1112,27 +1160,22 @@ export class AgentDirectChannel implements AgentTaskEventSource {
       })
     // A 401 or 403 that names an `error_code` is the box refusing the turn, which a fresh
     // grant would not change: it is answered once, as it is. Only one without a code renews.
-    //
-    // A sealed message goes only on the channel the stream heard, and is never sent after a
-    // renewal, its own or another message's: the fresh channel may name another box, whose hello
-    // nobody read, and behind the dev proxy every box of a chat has the same address, so not even
-    // an equal one proves it. The redial that follows a drop reads a new hello.
-    const post = async (input: AgentTaskInput | BoxMessage) => {
+    const post = async (input: AgentTaskInput | BoxMessage, admission?: PendingAdmission) => {
       const sealed = input.type === "message" && input.sealed === true
-      if (sealed && current !== heard) {
-        throw sealedRefusal("the box channel was renewed, and its box did not say it seals a turn.")
+      if (!sealed) {
+        const response = await postTo(current, input)
+        if (!isGrantRejection(response.status)) return response
+        const body = await response.json().catch(() => null)
+        if (errorCodeOf(body) !== undefined) return withBody(response, body)
+        await renew()
+        return postTo(current, input)
       }
-      const response = await postOnce(input)
+      const response = await postTo(current === vouched ? current : await vouch(admission), input)
       if (!isGrantRejection(response.status)) return response
       const body = await response.json().catch(() => null)
       if (errorCodeOf(body) !== undefined) return withBody(response, body)
       await renew()
-      if (sealed) {
-        throw sealedRefusal(
-          "the box channel was renewed, and a sealed message is not repeated on it.",
-        )
-      }
-      return postOnce(input)
+      return postTo(await vouch(admission), input)
     }
     return {
       close,
@@ -1144,7 +1187,7 @@ export class AgentDirectChannel implements AgentTaskEventSource {
           return true
         }),
       message: (input, admission) => {
-        post(input).then(
+        post(input, admission).then(
           async (response) => {
             if (response.ok) {
               admission.settle(true)
@@ -1177,6 +1220,50 @@ export class AgentDirectChannel implements AgentTaskEventSource {
         return true
       },
     }
+  }
+
+  /**
+   * The hello of a short extra stream on the channel, which asks for no replay and closes once the
+   * hello came. Null when the stream ended or said nothing in time; rejects when it did not open.
+   */
+  private probeHello(
+    fetch: AgentFetch,
+    channel: AgentTaskChannel,
+    signal: AbortSignal | undefined,
+  ): Promise<Record<string, unknown> | null> {
+    return new Promise((resolve, reject) => {
+      let close: (() => void) | undefined
+      let settled = false
+      const settle = () => {
+        if (settled) return false
+        settled = true
+        clearTimeout(timer)
+        signal?.removeEventListener("abort", aborted)
+        return true
+      }
+      const finish = (hello: Record<string, unknown> | null) => {
+        if (!settle()) return
+        close?.()
+        resolve(hello)
+      }
+      // A close of the session closes the probe as asked, which is no loss the stream reports.
+      const aborted = () => finish(null)
+      const timer = setTimeout(() => finish(null), CONNECT_TIMEOUT_MS)
+      signal?.addEventListener("abort", aborted, { once: true })
+      this.readEvents(fetch, boxRoute(channel.wsUrl, "events"), {
+        ...(signal ? { signal } : {}),
+        onFrame: (frame) => finish(frame.type === "hello" ? (asObject(frame.payload) ?? {}) : null),
+        onLost: () => finish(null),
+      }).then(
+        (opened) => {
+          close = opened
+          if (settled) opened()
+        },
+        (error: unknown) => {
+          if (settle()) reject(error)
+        },
+      )
+    })
   }
 
   /** Opens the box event stream; resolves once the box answered, with the way to close it. */

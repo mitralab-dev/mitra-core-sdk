@@ -859,7 +859,11 @@ const JSON_HEADERS = new Headers({ "content-type": "application/json" })
 class FakeBoxHttp {
   readonly eventUrls: string[] = []
   readonly posts: { url: string; body: unknown }[] = []
-  private readonly streams: ReadableStreamDefaultController<Uint8Array>[] = []
+  private readonly streams: {
+    controller: ReadableStreamDefaultController<Uint8Array>
+    open: boolean
+    probe: boolean
+  }[] = []
   eventsStatus = 200
   /** Statuses the next event stream requests answer, before `eventsStatus` applies. */
   readonly eventsStatuses: number[] = []
@@ -895,8 +899,11 @@ class FakeBoxHttp {
         controller = value
       },
     })
-    this.streams.push(controller)
+    // A stream asked for no replay is a sealed message's probe, which the SDK closes on its hello.
+    const entry = { controller, open: true, probe: !new URL(url).searchParams.has("fromSequence") }
+    this.streams.push(entry)
     init.signal?.addEventListener("abort", () => {
+      entry.open = false
       try {
         controller.error(new Error("aborted"))
       } catch {
@@ -914,11 +921,17 @@ class FakeBoxHttp {
 
   push(type: string, payload: unknown = {}, sequence?: number): void {
     const frame = JSON.stringify({ type, payload, timestamp: 1, ...(sequence ? { sequence } : {}) })
-    this.streams.at(-1)?.enqueue(new TextEncoder().encode(`: ping\n\ndata: ${frame}\n\n`))
+    // The latest stream, past a probe the SDK closed on its hello: any other closed one still
+    // throws here, as the stream a test writes to should not have been closed.
+    const stream = this.streams.filter((candidate) => candidate.open || !candidate.probe).at(-1)
+    stream?.controller.enqueue(new TextEncoder().encode(`: ping\n\ndata: ${frame}\n\n`))
   }
 
   end(): void {
-    this.streams.at(-1)?.close()
+    this.streams
+      .filter((candidate) => candidate.open || !candidate.probe)
+      .at(-1)
+      ?.controller.close()
   }
 }
 
@@ -3730,7 +3743,7 @@ describe("Agent queue commands while the running turn's channel reconnects", () 
 })
 
 describe("Agent sealed turn", () => {
-  const HELLO = { taskId: "task-1", threadId: "thread-1", lastSequence: 0 }
+  const HELLO = { taskId: "task-1", threadId: "thread-1", lastSequence: 0, generation: "gen-1" }
 
   async function refusal(promise: Promise<unknown>): Promise<AgentTaskTurnError> {
     const error = await promise.then(
@@ -3898,24 +3911,105 @@ describe("Agent sealed turn", () => {
   it.each([
     ["another box", OTHER_BOX_URL],
     ["the same address", FRESH_BOX_URL],
-  ])("never repeats a sealed POST after a grant renewal that names %s", async (_name, renewed) => {
+  ])(
+    "sends a sealed POST refused for its grant again once the renewed channel, naming %s, says it is the stream's box and seals",
+    async (_name, renewed) => {
+      const box = new FakeBoxHttp()
+      box.answers.push({ status: 401 })
+      const channel = vi
+        .fn<NonNullable<AgentTasksModule["channel"]>>()
+        .mockResolvedValueOnce({ wsUrl: BOX_URL, lastSequence: 0 })
+        .mockResolvedValue({ wsUrl: renewed, lastSequence: 0 })
+      const tasks = createTasks(channel)
+      const { session } = open(tasks, { fetch: box.fetch, transport: "http" })
+
+      const sealed = session.sendAndWait("Answer from another agent", { sealed: true })
+      await vi.waitFor(() => expect(box.eventUrls).toHaveLength(1))
+      box.push("hello", { ...HELLO, sealedTurns: true })
+      await vi.waitFor(() => expect(box.eventUrls).toHaveLength(2))
+      const probe = new URL(box.eventUrls[1]!)
+      expect(probe.host).toBe(new URL(renewed).host)
+      expect(probe.searchParams.has("fromSequence")).toBe(false)
+      expect(box.posts).toHaveLength(1)
+
+      box.push("hello", { ...HELLO, sealedTurns: true })
+      await vi.waitFor(() => expect(box.posts).toHaveLength(2))
+      expect(box.posts[1]?.body).toMatchObject({
+        content: "Answer from another agent",
+        sealed: true,
+      })
+      expect(new URL(box.posts[1]!.url).host).toBe(new URL(renewed).host)
+      box.push("stepStart", { lifecycle: { turnId: "turn-1" } }, 1)
+      box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-1" } }, 2)
+      await expect(sealed).resolves.toMatchObject({ reason: "endTurn" })
+      expect(box.eventUrls).toHaveLength(2)
+      session.close()
+    },
+  )
+
+  it.each([
+    ["does not announce sealed turns", { ...HELLO }],
+    ["serves another thread", { ...HELLO, threadId: "thread-2", sealedTurns: true }],
+  ])(
+    "refuses a sealed POST refused for its grant when the renewed channel's hello %s",
+    async (_name, probeHello) => {
+      const box = new FakeBoxHttp()
+      box.answers.push({ status: 401 })
+      const channel = vi
+        .fn<NonNullable<AgentTasksModule["channel"]>>()
+        .mockResolvedValueOnce({ wsUrl: BOX_URL, lastSequence: 0 })
+        .mockResolvedValue({ wsUrl: OTHER_BOX_URL, lastSequence: 0 })
+      const tasks = createTasks(channel)
+      const { session } = open(tasks, { fetch: box.fetch, transport: "http" })
+
+      const sealed = session.sendAndWait("Answer from another agent", { sealed: true })
+      await vi.waitFor(() => expect(box.eventUrls).toHaveLength(1))
+      box.push("hello", { ...HELLO, sealedTurns: true })
+      await vi.waitFor(() => expect(box.eventUrls).toHaveLength(2))
+      box.push("hello", probeHello)
+
+      expect((await refusal(sealed)).code).toBe("SEALED_TURN_UNSUPPORTED")
+      expect(box.posts).toHaveLength(1)
+      expect(session.status).toBe("idle")
+      session.close()
+    },
+  )
+
+  it("renews once more when the renewed channel's grant is stale by the time it is probed", async () => {
     const box = new FakeBoxHttp()
     box.answers.push({ status: 401 })
-    const channel = vi
-      .fn<NonNullable<AgentTasksModule["channel"]>>()
-      .mockResolvedValueOnce({ wsUrl: BOX_URL, lastSequence: 0 })
-      .mockResolvedValue({ wsUrl: renewed, lastSequence: 0 })
-    const tasks = createTasks(channel)
+    const tasks = createTasks(offer())
     const { session } = open(tasks, { fetch: box.fetch, transport: "http" })
 
     const sealed = session.sendAndWait("Answer from another agent", { sealed: true })
     await vi.waitFor(() => expect(box.eventUrls).toHaveLength(1))
+    box.eventsStatuses.push(401)
+    box.push("hello", { ...HELLO, sealedTurns: true })
+    await vi.waitFor(() => expect(box.eventUrls).toHaveLength(3))
+    expect(tasks.channel).toHaveBeenCalledTimes(3)
+    box.push("hello", { ...HELLO, sealedTurns: true })
+    await vi.waitFor(() => expect(box.posts).toHaveLength(2))
+    expect(box.posts[1]?.body).toMatchObject({ sealed: true })
+    box.push("stepStart", { lifecycle: { turnId: "turn-1" } }, 1)
+    box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-1" } }, 2)
+    await expect(sealed).resolves.toMatchObject({ reason: "endTurn" })
+    session.close()
+  })
+
+  it("refuses sealed when the renewed channel's stream cannot be read", async () => {
+    const box = new FakeBoxHttp()
+    box.answers.push({ status: 401 })
+    const tasks = createTasks(offer())
+    const { session } = open(tasks, { fetch: box.fetch, transport: "http" })
+
+    const sealed = session.sendAndWait("Answer from another agent", { sealed: true })
+    await vi.waitFor(() => expect(box.eventUrls).toHaveLength(1))
+    box.eventsStatuses.push(404)
     box.push("hello", { ...HELLO, sealedTurns: true })
 
-    const error = await refusal(sealed)
-    expect(error.code).toBe("SEALED_TURN_UNSUPPORTED")
+    expect((await refusal(sealed)).code).toBe("SEALED_TURN_UNSUPPORTED")
+    expect(box.eventUrls).toHaveLength(2)
     expect(box.posts).toHaveLength(1)
-    expect(tasks.channel).toHaveBeenCalledTimes(2)
     session.close()
   })
 
@@ -3951,10 +4045,12 @@ describe("Agent sealed turn", () => {
     box.push("textDelta", { text: "Answered", lifecycle: { turnId: "turn-1" } })
 
     renewed()
+    await vi.waitFor(() => expect(box.eventUrls).toHaveLength(2))
+    box.push("hello", HELLO)
     expect((await refusal(sealed)).code).toBe("SEALED_TURN_UNSUPPORTED")
     expect(session.status).toBe("streaming")
     box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-1" } }, 2)
-    await expect(normal).resolves.toMatchObject({ reason: "endTurn" })
+    await expect(normal).resolves.toMatchObject({ content: "Answered", reason: "endTurn" })
     await vi.waitFor(() => expect(session.status).toBe("idle"))
     expect(box.posts).toHaveLength(2)
     session.close()
@@ -3991,6 +4087,8 @@ describe("Agent sealed turn", () => {
     const sent = box.posts[1]?.body as { content: string; clientMessageId: string }
 
     renewed()
+    await vi.waitFor(() => expect(box.eventUrls).toHaveLength(2))
+    box.push("hello", HELLO)
     expect((await refusal(sealed)).code).toBe("SEALED_TURN_UNSUPPORTED")
     expect(session.status).toBe("idle")
 
@@ -4009,7 +4107,7 @@ describe("Agent sealed turn", () => {
     session.close()
   })
 
-  it("refuses sealed without a POST once a renewal moved the channel to another box", async () => {
+  it("sends sealed after another message renewed the grant, minutes later, once the renewed channel says it seals", async () => {
     const box = new FakeBoxHttp()
     box.answers.push({ status: 401 })
     const channel = vi
@@ -4026,13 +4124,28 @@ describe("Agent sealed turn", () => {
     box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-1" } }, 2)
     await vi.waitFor(() => expect(session.status).toBe("idle"))
 
-    const error = await refusal(session.sendAndWait("Answer from another agent", { sealed: true }))
-    expect(error.code).toBe("SEALED_TURN_UNSUPPORTED")
+    const sealed = session.sendAndWait("Answer from another agent", { sealed: true })
+    await vi.waitFor(() => expect(box.eventUrls).toHaveLength(2))
     expect(box.posts).toHaveLength(2)
+    box.push("hello", { ...HELLO, lastSequence: 2, sealedTurns: true })
+    await vi.waitFor(() => expect(box.posts).toHaveLength(3))
+    expect(box.posts[2]?.body).toMatchObject({ content: "Answer from another agent", sealed: true })
+    expect(new URL(box.posts[2]!.url).host).toBe(new URL(OTHER_BOX_URL).host)
+    box.push("stepStart", { lifecycle: { turnId: "turn-2" } }, 3)
+    box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-2" } }, 4)
+    await expect(sealed).resolves.toMatchObject({ reason: "endTurn" })
+
+    // Vouched once: the next sealed message on the same channel needs no other probe.
+    const again = session.sendAndWait("Another answer", { sealed: true })
+    await vi.waitFor(() => expect(box.posts).toHaveLength(4))
+    box.push("stepStart", { lifecycle: { turnId: "turn-3" } }, 5)
+    box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-3" } }, 6)
+    await expect(again).resolves.toMatchObject({ reason: "endTurn" })
+    expect(box.eventUrls).toHaveLength(2)
     session.close()
   })
 
-  it("refuses sealed without a POST once a renewal kept the same address, as behind the dev proxy", async () => {
+  it("refuses sealed after another message renewed the grant when the renewed channel does not say it seals", async () => {
     const box = new FakeBoxHttp()
     box.answers.push({ status: 401 })
     const tasks = createTasks(offer())
@@ -4045,10 +4158,20 @@ describe("Agent sealed turn", () => {
     box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-1" } }, 2)
     await vi.waitFor(() => expect(session.status).toBe("idle"))
 
-    const error = await refusal(session.sendAndWait("Answer from another agent", { sealed: true }))
-    expect(error.code).toBe("SEALED_TURN_UNSUPPORTED")
+    const sealed = session.sendAndWait("Answer from another agent", { sealed: true })
+    await vi.waitFor(() => expect(box.eventUrls).toHaveLength(2))
+    box.push("hello", { ...HELLO, lastSequence: 2 })
+    expect((await refusal(sealed)).code).toBe("SEALED_TURN_UNSUPPORTED")
     expect(box.posts).toHaveLength(2)
     expect(session.status).toBe("idle")
+
+    // The stream was left alone: a normal message still goes and its turn comes on it.
+    const normal = session.sendAndWait("Normal again")
+    await vi.waitFor(() => expect(box.posts).toHaveLength(3))
+    box.push("stepStart", { lifecycle: { turnId: "turn-2" } }, 3)
+    box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-2" } }, 4)
+    await expect(normal).resolves.toMatchObject({ reason: "endTurn" })
+    expect(box.eventUrls).toHaveLength(2)
     session.close()
   })
 
