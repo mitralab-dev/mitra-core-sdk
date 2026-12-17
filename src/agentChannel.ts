@@ -164,6 +164,8 @@ interface PendingAdmission {
   hold(): void
   /** Starts the admission clock again on a wire that is back. */
   rearm(): void
+  /** False once the message was taken, refused or failed: nothing may send it any more. */
+  pending(): boolean
 }
 
 /** The direct channel of one open chat. */
@@ -688,6 +690,7 @@ export class AgentDirectChannel implements AgentTaskEventSource {
         },
         hold: () => clearTimeout(timer),
         rearm: arm,
+        pending: () => link.admissions.includes(admission),
       }
       arm()
     })
@@ -1170,12 +1173,24 @@ export class AgentDirectChannel implements AgentTaskEventSource {
         await renew()
         return postTo(current, input)
       }
+      // A message its caller was already told failed (timed out, or closed) is never sent again.
+      const stillPending = () => {
+        if (admission && !admission.pending()) {
+          throw sealedRefusal("the message failed before the renewed channel was confirmed.")
+        }
+      }
       const response = await postTo(current === vouched ? current : await vouch(admission), input)
       if (!isGrantRejection(response.status)) return response
       const body = await response.json().catch(() => null)
       if (errorCodeOf(body) !== undefined) return withBody(response, body)
+      stillPending()
+      // The renewal is not the box deciding the turn either: the clock stops until the probe.
+      admission?.hold()
       await renew()
-      return postTo(await vouch(admission), input)
+      stillPending()
+      const channel = await vouch(admission)
+      stillPending()
+      return postTo(channel, input)
     }
     return {
       close,

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
+  ADMISSION_TIMEOUT_MS,
   AgentDirectChannel,
   boxRoute,
   isChannelHostAllowed,
@@ -4011,6 +4012,76 @@ describe("Agent sealed turn", () => {
     expect(box.eventUrls).toHaveLength(2)
     expect(box.posts).toHaveLength(1)
     session.close()
+  })
+
+  it("stops the admission clock while the grant renews for a sealed POST, and sends it after", async () => {
+    vi.useFakeTimers()
+    const box = new FakeBoxHttp()
+    box.answers.push({ status: 401 })
+    let renewed!: () => void
+    const renewal = new Promise<void>((resolve) => {
+      renewed = resolve
+    })
+    const channel = vi
+      .fn<NonNullable<AgentTasksModule["channel"]>>()
+      .mockResolvedValueOnce({ wsUrl: BOX_URL, lastSequence: 0 })
+      .mockImplementation(async () => {
+        await renewal
+        return { wsUrl: FRESH_BOX_URL, lastSequence: 0 }
+      })
+    const tasks = createTasks(channel)
+    const { session } = open(tasks, { fetch: box.fetch, transport: "http" })
+
+    const sealed = session.sendAndWait("Answer from another agent", { sealed: true })
+    let settled = false
+    void sealed.then(
+      () => (settled = true),
+      () => (settled = true),
+    )
+    await vi.waitFor(() => expect(box.eventUrls).toHaveLength(1))
+    box.push("hello", { ...HELLO, sealedTurns: true })
+    await vi.waitFor(() => expect(channel).toHaveBeenCalledTimes(2))
+    await vi.advanceTimersByTimeAsync(ADMISSION_TIMEOUT_MS + 1_000)
+    expect(settled).toBe(false)
+
+    renewed()
+    await vi.waitFor(() => expect(box.eventUrls).toHaveLength(2))
+    box.push("hello", { ...HELLO, sealedTurns: true })
+    await vi.waitFor(() => expect(box.posts).toHaveLength(2))
+    box.push("stepStart", { lifecycle: { turnId: "turn-1" } }, 1)
+    box.push("stepFinish", { reason: "endTurn", lifecycle: { turnId: "turn-1" } }, 2)
+    await expect(sealed).resolves.toMatchObject({ reason: "endTurn" })
+    session.close()
+  })
+
+  it("never sends a sealed POST again once its caller was told it failed during the renewal", async () => {
+    const box = new FakeBoxHttp()
+    box.answers.push({ status: 401 })
+    let renewed!: () => void
+    const renewal = new Promise<void>((resolve) => {
+      renewed = resolve
+    })
+    const channel = vi
+      .fn<NonNullable<AgentTasksModule["channel"]>>()
+      .mockResolvedValueOnce({ wsUrl: BOX_URL, lastSequence: 0 })
+      .mockImplementation(async () => {
+        await renewal
+        return { wsUrl: FRESH_BOX_URL, lastSequence: 0 }
+      })
+    const tasks = createTasks(channel)
+    const { session } = open(tasks, { fetch: box.fetch, transport: "http" })
+
+    const sealed = session.sendAndWait("Answer from another agent", { sealed: true })
+    await vi.waitFor(() => expect(box.eventUrls).toHaveLength(1))
+    box.push("hello", { ...HELLO, sealedTurns: true })
+    await vi.waitFor(() => expect(channel).toHaveBeenCalledTimes(2))
+    session.close()
+    await expect(sealed).rejects.toThrow()
+
+    renewed()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(box.posts).toHaveLength(1)
+    expect(box.eventUrls).toHaveLength(1)
   })
 
   it("keeps a message the box took while a sealed POST waited on the grant renewal", async () => {
