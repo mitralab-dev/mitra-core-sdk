@@ -1028,8 +1028,8 @@ describe("Crew 3: a send while the network is down", () => {
 })
 
 describe("Crew 3b: a message held before the session", () => {
-  // The platform SDK holds a message while the browser is offline, before it reaches the session,
-  // and tells the screen its id then: it goes out with that same id when the network is back.
+  // A layer that kept a message before it reached the session has told the screen its id
+  // already: it goes out with that same id.
   it("sends with the id it was given and returns it", async () => {
     const tasks = createTasks()
     const session = manager(tasks, new FakeEventSource()).session({ taskId: "task-1" })
@@ -1078,6 +1078,320 @@ describe("Crew 3b: a message held before the session", () => {
       ),
     )
     session.close()
+  })
+})
+
+describe("a message whose request got no response before it left", () => {
+  // Chrome on Mac after a VPN toggle (2026-12-09): `navigator.onLine` stuck false with the network
+  // up, and the platform SDK, which kept every message out of the session while offline, never
+  // sent one. The session now keeps the message itself when a step before it fails for lack of
+  // network, and asks the concrete SDK's pace when to try again.
+  const offline = () => new TypeError("Failed to fetch")
+
+  function paced() {
+    const waits: { resolve(again: boolean): void; signal: AbortSignal; taskId: string }[] = []
+    const retry = vi.fn(
+      (failure: { taskId: string; error: unknown }, signal: AbortSignal) =>
+        new Promise<boolean>((resolve) => {
+          waits.push({ resolve, signal, taskId: failure.taskId })
+        }),
+    )
+    const pace = vi.fn(() => retry)
+    return { waits, retry, pace }
+  }
+
+  async function idle(
+    tasks: ReturnType<typeof createTasks>,
+    pace?: AgentTaskSessionManagerOptions["retryUnanswered"],
+  ) {
+    const source = new FakeEventSource()
+    const session = manager(tasks, source, pace ? { retryUnanswered: pace } : {}).session({
+      taskId: "task-1",
+    })
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    return { session, source }
+  }
+
+  it("keeps the message, tries again when the pace says so, and sends it once", async () => {
+    const tasks = createTasks()
+    const { waits, retry, pace } = paced()
+    const { session } = await idle(tasks, pace)
+    const errors = vi.fn()
+    session.on("error", errors)
+    // The read of the turn's baseline is the last step before the message leaves.
+    tasks.listMessages.mockRejectedValueOnce(offline())
+
+    const result = session.sendAndWait("hello", { clientMessageId: "m-1" })
+    await vi.waitFor(() => expect(waits).toHaveLength(1))
+
+    expect(waits[0]?.taskId).toBe("task-1")
+    expect(retry.mock.calls[0]?.[0].error).toBeInstanceOf(TypeError)
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+    expect(errors).not.toHaveBeenCalled()
+    expect(session.status).toBe("idle")
+
+    waits[0]?.resolve(true)
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    expect(tasks.sendInput.mock.calls[0]?.[1]).toMatchObject({
+      content: "hello",
+      clientMessageId: "m-1",
+    })
+    expect(session.status).toBe("streaming")
+    expect(pace).toHaveBeenCalledOnce()
+    expect(errors).not.toHaveBeenCalled()
+    session.close()
+    await expect(result).rejects.toThrow("closed")
+  })
+
+  // The create has no idempotency key: asked again after a response that got lost, it would make
+  // a second chat on the server.
+  it("does not ask again a task creation that reached the server and lost its response", async () => {
+    const tasks = createTasks()
+    const created: AgentTask[] = []
+    tasks.create = vi.fn<AgentTasksModule["create"]>(async () => {
+      created.push(TASK)
+      throw offline()
+    })
+    const { retry, pace } = paced()
+    const session = manager(tasks, new FakeEventSource(), { retryUnanswered: pace }).session({
+      create: true,
+      agentType: "CLAUDE",
+    })
+
+    await expect(session.sendAndWait("hello")).rejects.toThrow("Failed to fetch")
+    expect(tasks.create).toHaveBeenCalledOnce()
+    expect(created).toHaveLength(1)
+    expect(pace).not.toHaveBeenCalled()
+    expect(retry).not.toHaveBeenCalled()
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+    expect(session.taskId).toBeNull()
+    session.close()
+  })
+
+  it("rereads the history again instead of an error on every try", async () => {
+    const tasks = createTasks({ listMessages: copilotMessages([row("u1", "USER")]) })
+    const { waits, pace } = paced()
+    const { session, source } = await idle(tasks, pace)
+    const errors = vi.fn()
+    session.on("error", errors)
+    source.disconnect(new Error("idle retire"))
+    tasks.listMessages.mockRejectedValueOnce(offline())
+
+    session.send("next")
+    await vi.waitFor(() => expect(waits).toHaveLength(1))
+    expect(errors).not.toHaveBeenCalled()
+
+    waits[0]?.resolve(true)
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    expect(source.observers).toHaveLength(2)
+    expect(errors).not.toHaveBeenCalled()
+    session.close()
+  })
+
+  it("keeps the order of a message sent while the first one waits", async () => {
+    const tasks = createTasks()
+    const { waits, pace } = paced()
+    const { session } = await idle(tasks, pace)
+    tasks.listMessages.mockRejectedValueOnce(offline())
+
+    const first = session.send("first")
+    await vi.waitFor(() => expect(waits).toHaveLength(1))
+    const second = session.send("second")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+
+    waits[0]?.resolve(true)
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledTimes(2))
+    expect(tasks.sendInput.mock.calls.map(([, input]) => input)).toEqual([
+      expect.objectContaining({ content: "first", clientMessageId: first }),
+      expect.objectContaining({ content: "second", clientMessageId: second }),
+    ])
+    session.close()
+  })
+
+  it("sends nothing when the session closes during the wait, and says so to the waiter", async () => {
+    const tasks = createTasks()
+    const { waits, pace } = paced()
+    const { session } = await idle(tasks, pace)
+    tasks.listMessages.mockRejectedValueOnce(offline())
+
+    const result = session.sendAndWait("hello")
+    await vi.waitFor(() => expect(waits).toHaveLength(1))
+    session.close()
+
+    expect(waits[0]?.signal.aborted).toBe(true)
+    waits[0]?.resolve(false)
+    await expect(result).rejects.toThrow("never sent")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+  })
+
+  it("says never sent when the pace rejects on the close's abort", async () => {
+    const tasks = createTasks()
+    const pace = vi.fn(
+      () => (_failure: { taskId: string; error: unknown }, signal: AbortSignal) =>
+        new Promise<boolean>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+        }),
+    )
+    const { session } = await idle(tasks, pace)
+    tasks.listMessages.mockRejectedValueOnce(offline())
+
+    const result = session.sendAndWait("hello")
+    await vi.waitFor(() => expect(pace).toHaveBeenCalledOnce())
+    session.close()
+
+    await expect(result).rejects.toThrow("never sent")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+  })
+
+  it("says never sent to a message sent during a turn when the session closes in its wait", async () => {
+    const tasks = createTasks()
+    const { waits, pace } = paced()
+    const { session, source } = await idle(tasks, pace)
+    session.send("first")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    expect(session.status).toBe("streaming")
+    // The first drop reconnects at once; the second, right after, waits a second before it does,
+    // and a message sent meanwhile opens the channel itself.
+    source.disconnect(new Error("network"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    vi.spyOn(source, "open").mockRejectedValueOnce(offline())
+    source.disconnect(new Error("network"))
+
+    const second = session.sendAndWait("second")
+    await vi.waitFor(() => expect(waits).toHaveLength(1))
+    session.close()
+
+    expect(waits[0]?.signal.aborted).toBe(true)
+    await expect(second).rejects.toThrow("never sent")
+    waits[0]?.resolve(false)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
+  })
+
+  it("fails the message as before when the pace gives up", async () => {
+    const tasks = createTasks()
+    const { waits, pace } = paced()
+    const { session } = await idle(tasks, pace)
+    const errors = vi.fn()
+    session.on("error", errors)
+    tasks.listMessages.mockRejectedValueOnce(offline())
+
+    const result = session.sendAndWait("hello")
+    await vi.waitFor(() => expect(waits).toHaveLength(1))
+    waits[0]?.resolve(false)
+
+    await expect(result).rejects.toThrow("Failed to fetch")
+    expect(errors).toHaveBeenCalledWith({ error: "Failed to send Agent prompt: Failed to fetch" })
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+    expect(session.status).toBe("idle")
+    session.close()
+  })
+
+  it("does not keep a message the server answered with an error", async () => {
+    const tasks = createTasks()
+    const { retry, pace } = paced()
+    const { session } = await idle(tasks, pace)
+    tasks.listMessages.mockRejectedValueOnce(new Error("500 Internal Server Error"))
+
+    await expect(session.sendAndWait("hello")).rejects.toThrow("500")
+    expect(retry).not.toHaveBeenCalled()
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+    session.close()
+  })
+
+  it("fails at the first such failure without a pace, as it always did", async () => {
+    const tasks = createTasks()
+    const { session } = await idle(tasks)
+    tasks.listMessages.mockRejectedValueOnce(offline())
+
+    await expect(session.sendAndWait("hello")).rejects.toThrow("Failed to fetch")
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+    session.close()
+  })
+
+  it("keeps a message whose channel open got no response, and opens it again", async () => {
+    const tasks = createTasks()
+    const { waits, retry, pace } = paced()
+    const { session, source } = await idle(tasks, pace)
+    const errors = vi.fn()
+    session.on("error", errors)
+    source.disconnect(new Error("idle retire"))
+    vi.spyOn(source, "open").mockRejectedValueOnce(offline())
+
+    session.send("hello")
+    await vi.waitFor(() => expect(waits).toHaveLength(1))
+    expect(retry.mock.calls[0]?.[0].error).toBeInstanceOf(TypeError)
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+
+    waits[0]?.resolve(true)
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    expect(source.open).toHaveBeenCalledTimes(2)
+    expect(errors).not.toHaveBeenCalled()
+    session.close()
+  })
+
+  it("keeps a message sent while a turn runs when the channel it reopens got no response", async () => {
+    const tasks = createTasks()
+    const { waits, retry, pace } = paced()
+    const { session, source } = await idle(tasks, pace)
+    const errors = vi.fn()
+    session.on("error", errors)
+    session.send("first")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    expect(session.status).toBe("streaming")
+    // The first drop reconnects at once; the second, right after, waits a second before it does,
+    // and a message sent meanwhile opens the channel itself.
+    source.disconnect(new Error("network"))
+    await vi.waitFor(() => expect(source.observers).toHaveLength(2))
+    vi.spyOn(source, "open").mockRejectedValueOnce(offline())
+    source.disconnect(new Error("network"))
+
+    const second = session.send("second")
+    await vi.waitFor(() => expect(waits).toHaveLength(1))
+    expect(retry.mock.calls[0]?.[0].error).toBeInstanceOf(TypeError)
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
+
+    waits[0]?.resolve(true)
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledTimes(2))
+    expect(tasks.sendInput.mock.calls[1]?.[1]).toMatchObject({
+      content: "second",
+      clientMessageId: second,
+    })
+    expect(errors).not.toHaveBeenCalled()
+    session.close()
+  })
+
+  it("hands a message over once when the session closes while its channel opens", async () => {
+    const tasks = createTasks()
+    const { retry, pace } = paced()
+    const { session, source } = await idle(tasks, pace)
+    source.disconnect(new Error("idle retire"))
+    let fail: (error: unknown) => void = () => undefined
+    vi.spyOn(source, "open").mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = reject
+        }),
+    )
+
+    const result = session.sendAndWait("hello", { clientMessageId: "m-1" })
+    await vi.waitFor(() => expect(source.open).toHaveBeenCalledOnce())
+    session.close()
+    fail(offline())
+
+    await expect(result).rejects.toThrow("closed")
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    expect(tasks.sendInput.mock.calls[0]?.[1]).toMatchObject({
+      content: "hello",
+      clientMessageId: "m-1",
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(pace).not.toHaveBeenCalled()
+    expect(retry).not.toHaveBeenCalled()
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
   })
 })
 

@@ -2,6 +2,49 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.3.16
+
+This release carries the included AI paid by a workspace: the chat names the workspace whose
+included AI pays for it.
+
+- Added: `workspaceId?: string | number` in `NewAgentTaskSessionOptions`, `AgentSendOptions`,
+  `AgentTaskCreateInput` and the `message` input, for the workspace whose included AI pays for the
+  chat (a UUID for the new Mitra, a positive integer for the old one). The session sends it in the
+  `POST /api/v1/tasks` body and in the message to the Copilot (`POST /inputs`), also on a steer,
+  where `agentType` and `reasoningEffort` are dropped. The box channel does not take it to the
+  Copilot, so the session remembers the workspace the chat is bound to (the one it was created
+  with, or one the Copilot took): a message with another workspace, or the first one of a session
+  opened by `taskId`, goes over `POST /inputs` even with the box channel up and is followed by the
+  box's answer on the channel (its `clientMessageId` on `stepStart`, `steer` or `messageQueued`),
+  as a message sent there. Until that echo, every message of the session goes the same way, with
+  or without `workspaceId`, so none can pass it on the socket; after it, the same workspace goes
+  over the socket without the field. A message the Copilot took does not fail when the box never
+  echoes it, nor joins the running turn: it waits, as a queued one does, for a frame that names
+  it, and a box refusal naming it rejects it with `AgentTaskTurnError`, leaving that turn alone. A refusal (`400`, `403`, `409`) rejects that message as any input error does and is not remembered. The field is
+  sent whenever defined, not only when truthy, so a bad value reaches the Copilot's `400`; `null`
+  counts as absent. Sent with a turn running, the message follows the chat's model, as any message
+  that goes to the Copilot then. A message pushed over the Copilot while an echo is pending also
+  follows the chat's model when a turn runs. Binding by message works only on a runner chat that
+  has not started (the Copilot answers `409` for a T3 chat and for one with messages, and asking
+  for the box channel may move a chat to T3): a T3 chat names its workspace at creation. Nothing
+  changes for a caller that does not pass it.
+
+## 0.3.15
+
+This release carries the message that waits for the network instead of failing when a step before
+it got no response (#175).
+
+- `createAgentTaskSessionManager` takes the optional `retryUnanswered`, with the new
+  `AgentUnansweredRetry` type: a message whose channel open, history read or turn baseline read
+  got no response at all (`fetch` rejected with a `TypeError`) is kept and those steps are asked
+  again on the pace it gives, instead of failing; it goes out once when the network answers, and
+  the messages sent after it keep their order behind it. A close during the wait sends nothing
+  and rejects its `sendAndWait` with `never sent`, also when the pace rejects on the close's
+  abort. The task's creation is not asked again: the server may have created the task with the
+  response lost, and a second create would be a second chat, so a create that got no response
+  fails the message as before. An error the server answered still fails the message at once.
+  Without the option nothing changes.
+
 ## 0.3.14
 
 This release carries the Crew reopen fixes and the end of the turn with the background work left:

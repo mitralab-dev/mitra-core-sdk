@@ -228,6 +228,31 @@ describe("Agent task session", () => {
     expect(body).not.toHaveProperty("scope")
   })
 
+  it("names the workspace on task creation and on the message sent to the Copilot", async () => {
+    const tasks = createTasks()
+    const manager = createAgentTaskSessionManager({ tasks, eventSource: new FakeEventSource() })
+    const session = manager.session({
+      create: true,
+      agentType: "CLAUDE",
+      workspaceId: "7f9c2b1e-4d3a-4f8e-9b6c-2a1d0e5f7c3b",
+      transport: "http",
+    })
+
+    session.send("hello", { workspaceId: 42 })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+
+    expect(tasks.create.mock.calls[0]?.[0]).toStrictEqual({
+      agentType: "CLAUDE",
+      workspaceId: "7f9c2b1e-4d3a-4f8e-9b6c-2a1d0e5f7c3b",
+    })
+    expect(tasks.sendInput).toHaveBeenCalledWith("task-1", {
+      type: "message",
+      content: "hello",
+      workspaceId: 42,
+      clientMessageId: expect.any(String),
+    })
+  })
+
   it("still sends the prompt when the session is closed inside taskCreated", async () => {
     // Generated apps close the creating session in their taskCreated handler and reopen by
     // task id. The prompt reached the point where its task exists, so it must go out anyway.

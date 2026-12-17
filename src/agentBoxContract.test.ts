@@ -85,7 +85,7 @@ const EMPTY: Page<never> = {
   page: { size: 0, totalElements: 0, totalPages: 0, number: 0 },
 }
 
-function openSession() {
+function openSession(workspaceId?: string | number) {
   const tasks = {
     list: vi.fn(async () => EMPTY),
     get: vi.fn(async () => TASK),
@@ -107,7 +107,12 @@ function openSession() {
       WebSocket: BoxSocket as unknown as AgentWebSocketConstructor,
     },
   })
-  const session = manager.session({ create: true, agentType: "CLAUDE", agentId: "agent-1" })
+  const session = manager.session({
+    create: true,
+    agentType: "CLAUDE",
+    agentId: "agent-1",
+    ...(workspaceId !== undefined ? { workspaceId } : {}),
+  })
   return { session, tasks }
 }
 
@@ -1483,5 +1488,357 @@ describe("Agent box state on open", () => {
     frame(second, "hello", { threadId: "thread-1", lastSequence: 4 })
     expect(session.queue.map((item) => item.id)).toEqual(["q-1"])
     session.close()
+  })
+})
+
+// The box admits a message through the Copilot with a frame of its own and no workspace
+// (agent-box-sidecar), so only the Copilot can bind one: a workspace the chat is not known to be
+// bound to goes over POST /inputs, and the socket carries the rest.
+describe("Agent workspace on the box channel", () => {
+  function stepStart(socket: BoxSocket, sent: Record<string, unknown> | undefined, n: number) {
+    frame(
+      socket,
+      "stepStart",
+      { lifecycle: { turnId: `turn-${n}`, clientMessageId: idOf(sent) } },
+      n * 10,
+    )
+  }
+
+  function stepFinish(socket: BoxSocket, n: number) {
+    frame(socket, "stepFinish", { reason: "stop", lifecycle: { turnId: `turn-${n}` } }, n * 10 + 1)
+  }
+
+  it("keeps the socket for the workspace the chat was created with", async () => {
+    const { session, tasks } = openSession(42)
+    session.send("List the files", { agentType: "CODEX", workspaceId: "42" })
+    await vi.waitFor(() => expect(BoxSocket.instances.at(-1)?.sent).toHaveLength(1))
+
+    expect(tasks.create).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: 42 }))
+    const sent = BoxSocket.instances.at(-1)!.sent[0]
+    expect(sent).toMatchObject({ type: "message", content: "List the files", agentType: "CODEX" })
+    expect(sent).not.toHaveProperty("workspaceId")
+    expect(tasks.sendInput).not.toHaveBeenCalled()
+  })
+
+  it("sends a padded workspace over the Copilot, which refuses it with 400", async () => {
+    const { session, tasks } = openSession(42)
+    const socket = await idleSocket(session)
+    tasks.sendInput.mockRejectedValueOnce(
+      Object.assign(new Error("Invalid workspace"), { status: 400, code: "INVALID_WORKSPACE_ID" }),
+    )
+
+    await expect(session.sendAndWait("padded", { workspaceId: " 42" })).rejects.toThrow(
+      "Invalid workspace",
+    )
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
+    expect(tasks.sendInput.mock.calls[0]?.[1]).toMatchObject({
+      content: "padded",
+      workspaceId: " 42",
+    })
+    expect(socket.sent).toHaveLength(1)
+  })
+
+  it.each([
+    [400, "INVALID_WORKSPACE_ID"],
+    [403, "WORKSPACE_ACCESS_DENIED"],
+    [409, "WORKSPACE_MISMATCH"],
+  ])("does not remember a workspace the Copilot refused with %i", async (status, code) => {
+    const { session, tasks } = openSession()
+    tasks.sendInput.mockRejectedValueOnce(Object.assign(new Error("Refused"), { status, code }))
+    const errors: unknown[] = []
+    session.on("error", (error) => errors.push(error))
+
+    await expect(session.sendAndWait("first", { workspaceId: 42 })).rejects.toThrow("Refused")
+    expect(errors).not.toHaveLength(0)
+
+    // Nothing waits for an echo after the refusal, so a plain message takes the socket again.
+    const plain = session.sendAndWait("plain")
+    await vi.waitFor(() => expect(BoxSocket.instances.at(-1)?.sent).toHaveLength(1))
+    const socket = BoxSocket.instances.at(-1)!
+    expect(socket.sent[0]).toMatchObject({ type: "message", content: "plain" })
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
+    stepStart(socket, socket.sent[0], 1)
+    stepFinish(socket, 1)
+    await plain
+
+    void session.sendAndWait("again", { workspaceId: 42 }).catch(() => undefined)
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledTimes(2))
+    expect(tasks.sendInput.mock.calls[1]?.[1]).toMatchObject({ content: "again", workspaceId: 42 })
+    expect(socket.sent).toHaveLength(1)
+  })
+
+  it("keeps the same workspace on the Copilot until the box echoes the message that bound it", async () => {
+    // The Copilot answers 202 once it listed the message, before the box took it: a second one on
+    // the socket could pass it.
+    const { session, tasks } = openSession()
+    const first = session.sendAndWait("first")
+    await vi.waitFor(() => expect(BoxSocket.instances.at(-1)?.sent).toHaveLength(1))
+    const socket = BoxSocket.instances.at(-1)!
+    stepStart(socket, socket.sent[0], 1)
+    stepFinish(socket, 1)
+    await first
+
+    const bind = session.sendAndWait("bind", { workspaceId: 42 })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    expect(tasks.sendInput.mock.calls[0]).toEqual([
+      "task-1",
+      { type: "message", content: "bind", workspaceId: 42, clientMessageId: expect.any(String) },
+    ])
+    session.send("before the echo", { mode: "queue", workspaceId: 42 })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledTimes(2))
+    expect(tasks.sendInput.mock.calls[1]?.[1]).toMatchObject({
+      content: "before the echo",
+      workspaceId: 42,
+    })
+    expect(socket.sent).toHaveLength(1)
+
+    const bindId = (tasks.sendInput.mock.calls[0]![1] as Record<string, unknown>).clientMessageId
+    const nextId = (tasks.sendInput.mock.calls[1]![1] as Record<string, unknown>).clientMessageId
+    frame(socket, "stepStart", { lifecycle: { turnId: "turn-2", clientMessageId: bindId } }, 20)
+    frame(
+      socket,
+      "messageQueued",
+      {
+        position: 1,
+        text: "before the echo",
+        lifecycle: { turnId: "turn-3", clientMessageId: nextId },
+      },
+      21,
+    )
+    frame(socket, "stepFinish", { reason: "stop", lifecycle: { turnId: "turn-2" } }, 22)
+    await bind
+    frame(socket, "stepStart", { lifecycle: { turnId: "turn-3", clientMessageId: nextId } }, 23)
+    frame(socket, "stepFinish", { reason: "stop", lifecycle: { turnId: "turn-3" } }, 24)
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    session.send("after the echo", { workspaceId: 42 })
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(2))
+    expect(socket.sent[1]).toMatchObject({ content: "after the echo" })
+    expect(socket.sent[1]).not.toHaveProperty("workspaceId")
+    expect(tasks.sendInput).toHaveBeenCalledTimes(2)
+  })
+
+  it("waits for the box's own stepStart for a message sent to bind its workspace", async () => {
+    const { session, tasks } = openSession()
+    const first = session.sendAndWait("first")
+    await vi.waitFor(() => expect(BoxSocket.instances.at(-1)?.sent).toHaveLength(1))
+    const socket = BoxSocket.instances.at(-1)!
+    stepStart(socket, socket.sent[0], 1)
+    stepFinish(socket, 1)
+    await first
+
+    let settled = false
+    const mine = session.sendAndWait("mine", { workspaceId: 42 }).finally(() => {
+      settled = true
+    })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    const id = (tasks.sendInput.mock.calls[0]![1] as Record<string, unknown>).clientMessageId
+    // Another tab's turn starts first: the HTTP 200 and its stepStart answer none of this message.
+    frame(
+      socket,
+      "stepStart",
+      { lifecycle: { turnId: "turn-x", clientMessageId: "other-tab" } },
+      20,
+    )
+    frame(socket, "textDelta", { text: "Other", lifecycle: { turnId: "turn-x" } })
+    frame(socket, "stepFinish", { reason: "stop", lifecycle: { turnId: "turn-x" } }, 21)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(settled).toBe(false)
+
+    frame(socket, "stepStart", { lifecycle: { turnId: "turn-2", clientMessageId: id } }, 30)
+    frame(socket, "textDelta", { text: "Mine", lifecycle: { turnId: "turn-2" } })
+    frame(socket, "stepFinish", { reason: "stop", lifecycle: { turnId: "turn-2" } }, 31)
+    await expect(mine).resolves.toMatchObject({ content: "Mine", reason: "stop" })
+  })
+
+  it("steers a message with a new workspace through the Copilot and follows the box's steer", async () => {
+    const { session, tasks, first, socket } = await runningTurn()
+    const steer = session.sendAndWait("Also birds", { agentType: "CODEX", workspaceId: "42" })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    // The Copilot restarts the live session for another model, so the model is dropped.
+    expect(tasks.sendInput.mock.calls[0]).toEqual([
+      "task-1",
+      {
+        type: "message",
+        content: "Also birds",
+        workspaceId: "42",
+        clientMessageId: expect.any(String),
+      },
+    ])
+    expect(socket.sent).toHaveLength(1)
+    const id = (tasks.sendInput.mock.calls[0]![1] as Record<string, unknown>).clientMessageId
+    frame(socket, "messageQueued", {
+      position: null,
+      lifecycle: { turnId: "turn-1", clientMessageId: id },
+    })
+    frame(
+      socket,
+      "steer",
+      {
+        messageId: "msg-2",
+        text: "Also birds",
+        lifecycle: { turnId: "turn-1", clientMessageId: id },
+      },
+      2,
+    )
+    frame(socket, "textDelta", { text: "Birds", lifecycle: { turnId: "turn-1" } })
+    frame(socket, "stepFinish", { reason: "stop", lifecycle: { turnId: "turn-1" } }, 3)
+
+    const [firstResult, steerResult] = await Promise.all([first, steer])
+    expect(steerResult).toBe(firstResult)
+    expect(firstResult.content).toBe("Birds")
+  })
+
+  it("gives a queued message with a new workspace its own turn, not the running one", async () => {
+    const { session, tasks, first, socket } = await runningTurn()
+    let settled = false
+    const queued = session
+      .sendAndWait("Also cats", { mode: "queue", workspaceId: 42 })
+      .finally(() => {
+        settled = true
+      })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    const body = tasks.sendInput.mock.calls[0]![1] as Record<string, unknown>
+    expect(body).toMatchObject({ content: "Also cats", mode: "queue", workspaceId: 42 })
+    const id = body.clientMessageId
+    frame(
+      socket,
+      "messageQueued",
+      { position: 1, text: "Also cats", lifecycle: { turnId: "turn-2", clientMessageId: id } },
+      2,
+    )
+    frame(socket, "textDelta", { text: "Lions", lifecycle: { turnId: "turn-1" } })
+    frame(socket, "stepFinish", { reason: "stop", lifecycle: { turnId: "turn-1" } }, 3)
+    await expect(first).resolves.toMatchObject({ content: "Lions" })
+    expect(settled).toBe(false)
+
+    frame(socket, "stepStart", { lifecycle: { turnId: "turn-2", clientMessageId: id } }, 4)
+    frame(socket, "textDelta", { text: "Cats", lifecycle: { turnId: "turn-2" } })
+    frame(socket, "stepFinish", { reason: "stop", lifecycle: { turnId: "turn-2" } }, 5)
+    await expect(queued).resolves.toMatchObject({ content: "Cats", reason: "stop" })
+  })
+
+  it("sends the first workspace of a session opened by task id through the Copilot once", async () => {
+    const tasks = {
+      list: vi.fn(async () => EMPTY),
+      get: vi.fn(async () => TASK),
+      create: vi.fn(async () => TASK),
+      rename: vi.fn(async () => TASK),
+      archive: vi.fn(async () => undefined),
+      sendInput: vi.fn<AgentTasksModule["sendInput"]>(async () => undefined),
+      listMessages: vi.fn(async () => EMPTY),
+      channel: vi.fn(async () => ({
+        wsUrl: "wss://3773-box1.e2b.app/api/mitra/chat/ws?grant=g",
+        lastSequence: 0,
+      })),
+    }
+    const manager = createAgentTaskSessionManager({
+      tasks,
+      eventSource: { open: async () => ({ close: () => undefined }) },
+      directChannel: {
+        apiUrl: "https://api.mitralab.ai",
+        WebSocket: BoxSocket as unknown as AgentWebSocketConstructor,
+      },
+    })
+    const session = manager.session({ taskId: "task-1" })
+    await vi.waitFor(() => expect(BoxSocket.instances.at(-1)?.readyState).toBe(1))
+    const socket = BoxSocket.instances.at(-1)!
+    frame(socket, "stateSent", {})
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+    const messages = () => socket.sent.filter((sent) => sent.type === "message")
+
+    const bound = session.sendAndWait("bind", { workspaceId: 42 })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    expect(tasks.sendInput.mock.calls[0]?.[1]).toMatchObject({ content: "bind", workspaceId: 42 })
+    expect(messages()).toHaveLength(0)
+    const id = (tasks.sendInput.mock.calls[0]![1] as Record<string, unknown>).clientMessageId
+    frame(socket, "stepStart", { lifecycle: { turnId: "turn-1", clientMessageId: id } }, 10)
+    frame(socket, "stepFinish", { reason: "stop", lifecycle: { turnId: "turn-1" } }, 11)
+    await bound
+
+    session.send("again", { workspaceId: 42 })
+    await vi.waitFor(() => expect(messages()).toHaveLength(1))
+    expect(messages()[0]).not.toHaveProperty("workspaceId")
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
+  })
+
+  async function idleSocket(session: ReturnType<typeof openSession>["session"]) {
+    const first = session.sendAndWait("first")
+    await vi.waitFor(() => expect(BoxSocket.instances.at(-1)?.sent).toHaveLength(1))
+    const socket = BoxSocket.instances.at(-1)!
+    stepStart(socket, socket.sent[0], 1)
+    stepFinish(socket, 1)
+    await first
+    return socket
+  }
+
+  it("sends every message through the Copilot while a bind still waits for the box", async () => {
+    const { session, tasks } = openSession()
+    const socket = await idleSocket(session)
+
+    const bind = session.sendAndWait("bind", { workspaceId: 42 })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    session.send("b", { mode: "queue" })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledTimes(2))
+    expect(tasks.sendInput.mock.calls[1]?.[1]).toMatchObject({ content: "b", mode: "queue" })
+    expect(tasks.sendInput.mock.calls[1]?.[1]).not.toHaveProperty("workspaceId")
+    expect(socket.sent).toHaveLength(1)
+
+    const bindId = (tasks.sendInput.mock.calls[0]![1] as Record<string, unknown>).clientMessageId
+    const bId = (tasks.sendInput.mock.calls[1]![1] as Record<string, unknown>).clientMessageId
+    frame(socket, "stepStart", { lifecycle: { turnId: "turn-2", clientMessageId: bindId } }, 20)
+    frame(
+      socket,
+      "messageQueued",
+      { position: 1, text: "b", lifecycle: { turnId: "turn-3", clientMessageId: bId } },
+      21,
+    )
+    frame(socket, "stepFinish", { reason: "stop", lifecycle: { turnId: "turn-2" } }, 22)
+    await bind
+    frame(socket, "stepStart", { lifecycle: { turnId: "turn-3", clientMessageId: bId } }, 23)
+    frame(socket, "stepFinish", { reason: "stop", lifecycle: { turnId: "turn-3" } }, 24)
+    await vi.waitFor(() => expect(session.status).toBe("idle"))
+
+    session.send("c")
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(2))
+    expect(socket.sent[1]).toMatchObject({ content: "c" })
+    expect(tasks.sendInput).toHaveBeenCalledTimes(2)
+  })
+
+  it("does not remember a workspace whose message the box refused on the channel", async () => {
+    const { session, tasks } = openSession()
+    const socket = await idleSocket(session)
+
+    const bind = session.sendAndWait("bind", { workspaceId: 42 })
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledOnce())
+    const id = (tasks.sendInput.mock.calls[0]![1] as Record<string, unknown>).clientMessageId
+    frame(socket, "error", { code: "NOT_ADMITTED", message: "Not admitted", clientMessageId: id })
+    await expect(bind).rejects.toThrow()
+
+    const plain = session.sendAndWait("plain")
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(2))
+    expect(socket.sent[1]).toMatchObject({ type: "message", content: "plain" })
+    expect(tasks.sendInput).toHaveBeenCalledOnce()
+    stepStart(socket, socket.sent[1], 3)
+    stepFinish(socket, 3)
+    await plain
+
+    void session.sendAndWait("again", { workspaceId: 42 }).catch(() => undefined)
+    await vi.waitFor(() => expect(tasks.sendInput).toHaveBeenCalledTimes(2))
+    expect(tasks.sendInput.mock.calls[1]?.[1]).toMatchObject({ content: "again", workspaceId: 42 })
+    expect(socket.sent).toHaveLength(2)
+  })
+
+  it("treats a null workspace as none, on creation and on the message", async () => {
+    const { session, tasks } = openSession(null as unknown as number)
+    session.send("hello", { workspaceId: null as unknown as number })
+    await vi.waitFor(() => expect(BoxSocket.instances.at(-1)?.sent).toHaveLength(1))
+
+    expect((tasks.create.mock.calls[0] as unknown[])[0]).not.toHaveProperty("workspaceId")
+    expect(tasks.create.mock.calls).toHaveLength(1)
+    const sent = BoxSocket.instances.at(-1)!.sent[0]
+    expect(sent).toMatchObject({ type: "message", content: "hello" })
+    expect(sent).not.toHaveProperty("workspaceId")
+    expect(tasks.sendInput).not.toHaveBeenCalled()
   })
 })
