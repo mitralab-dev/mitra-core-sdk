@@ -1073,8 +1073,8 @@ export class AgentDirectChannel implements AgentTaskEventSource {
       await renew()
       close = await this.readEvents(fetch, eventsUrl(), options)
     }
-    // The box whose hello the stream carries, which is the one that said whether it seals a turn.
-    const heardBox = boxAddress(current.wsUrl)
+    // The channel whose hello the stream carries, which is the one that said whether it seals a turn.
+    const heard = current
 
     const postOnce = (input: AgentTaskInput) =>
       fetch(boxRoute(current.wsUrl, "messages"), {
@@ -1087,13 +1087,14 @@ export class AgentDirectChannel implements AgentTaskEventSource {
     // A 401 or 403 that names an `error_code` is the box refusing the turn, which a fresh
     // grant would not change: it is answered once, as it is. Only one without a code renews.
     //
-    // A sealed message goes only to the box the stream heard, and is never repeated after a
-    // renewal: the fresh channel may name another box, whose hello nobody read, and behind the dev
-    // proxy every box of a chat has the same address, so not even an equal one proves it.
+    // A sealed message goes only on the channel the stream heard, and is never sent after a
+    // renewal, its own or another message's: the fresh channel may name another box, whose hello
+    // nobody read, and behind the dev proxy every box of a chat has the same address, so not even
+    // an equal one proves it. The redial that follows a drop reads a new hello.
     const post = async (input: AgentTaskInput | BoxMessage) => {
       const sealed = input.type === "message" && input.sealed === true
-      if (sealed && boxAddress(current.wsUrl) !== heardBox) {
-        throw sealedRefusal("the box channel moved to a box that did not say it seals a turn.")
+      if (sealed && current !== heard) {
+        throw sealedRefusal("the box channel was renewed, and its box did not say it seals a turn.")
       }
       const response = await postOnce(input)
       if (!isGrantRejection(response.status)) return response

@@ -1926,8 +1926,53 @@ class CoreAgentTaskSession implements AgentTaskSession {
     const { admitted, direct } = await this.handOver(input, this.openingMessageId)
     if (!direct) this.openingAwaitsStart = false
     handedOver()
-    if (!(await admitted)) return false
+    let taken: boolean
+    try {
+      taken = await admitted
+    } catch (error) {
+      if (!this.sealedOpeningRefused(error, clientMessageId, waiter)) throw error
+      return false
+    }
+    if (!taken) return false
     this.acceptOnce(clientMessageId)
+    return true
+  }
+
+  // A sealed message refused before the box ran it fails alone: a message sent behind it may
+  // already be taken by the box into a turn of its own, which this session still follows.
+  private sealedOpeningRefused(
+    error: unknown,
+    clientMessageId: string,
+    waiter: TurnWaiter | undefined,
+  ): boolean {
+    if (!(error instanceof AgentTaskTurnError) || error.code !== SEALED_TURN_UNSUPPORTED) {
+      return false
+    }
+    if (this.openingMessageId === clientMessageId) {
+      this.openingMessageId = undefined
+      this.openingAwaitsStart = false
+      if (this.activeWaiter === waiter) this.activeWaiter = undefined
+      // The turn this session opened for it never ran. A message the box took already runs in a
+      // turn of its own; one not taken yet opens its own turn when the box takes it.
+      const untaken = this.steers.filter((pending) => !pending.taken)
+      this.steers = this.steers.filter((pending) => pending.taken)
+      this.strayedSteers.push(...untaken)
+      if (
+        this.steers.length === 0 &&
+        (this._status === "streaming" || this._status === "cancelled")
+      ) {
+        this.setStatus("idle")
+      }
+    } else {
+      // Another turn started first, which left this one waiting behind it, and that turn goes on.
+      const steered = [...this.steers, ...this.strayedSteers].find(
+        (pending) => pending.clientMessageId === clientMessageId,
+      )
+      if (!steered) return false
+      this.forgetSteer(steered)
+    }
+    waiter?.reject(error)
+    this.emitSendError(error)
     return true
   }
 
