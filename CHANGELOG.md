@@ -2,6 +2,36 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.3.17
+
+This release carries the sealed turn (#173): a message marked as text from outside the chat, such
+as another agent's answer, runs on the box without writes, network or web search, and goes only to
+a box that announces it.
+
+- Added: `sealed?: boolean` in `AgentSendOptions` (`send` and `sendAndWait`) and in the `message`
+  input. The box runs that turn with only the Mitra MCP, and the next turn without the option is
+  normal again. No message steers across the seal: sealed during an open turn, or open during a
+  sealed turn, the box queues it behind that turn; sealed into a sealed turn it follows `mode`.
+- The option goes only to a box whose `hello` announces `sealedTurns: true` (mitra-sandbox#909).
+  The sealed message waits for that `hello` (up to 15 s) before its turn opens, and a message sent
+  meanwhile goes behind it; if the sealed one is refused, the other opens a turn of its own. A box
+  that does not announce it is refused, because an older box would drop the field and run the turn
+  open.
+- Without the box channel (box booting, channel declined or reconnecting) the sealed message never
+  goes to the Copilot, which does not carry the field: the session refuses it, and
+  `agentTasks.sendInput` refuses a message with `sealed` too.
+- Over HTTP, after a grant renewal on the stream (by that message or another one), the renewed
+  channel may reach another box. Before sending the sealed message the SDK opens a short side
+  stream on the renewed channel, with no replay, only to read its `hello`, and closes it. The
+  sealed message goes only if that `hello` announces `sealedTurns` and has the stream's `threadId`;
+  otherwise, or with no `hello` in 15 s, it is refused before reaching the box. The checked channel
+  holds for the next sealed messages until the next renewal. The main stream and normal messages do
+  not change, and the admission timer stops during the renewal and the probe. A message whose caller
+  was already told it failed is never sent again.
+- Every refusal is `AgentTaskTurnError` with `code: "SEALED_TURN_UNSUPPORTED"`, the same code the
+  box uses when its T3 cannot seal, and rejects only that message: a normal message the box already
+  took goes on in its own turn. Nothing changes for a caller that does not pass `sealed`.
+
 ## 0.3.16
 
 This release carries the included AI paid by a workspace: the chat names the workspace whose
