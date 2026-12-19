@@ -24,6 +24,11 @@ publishes.
 
 ## Versions
 
+- `0.3.17` is the `0.3.16` parity surface with `sealed` on the message, the sealed turn that
+  goes only to a box announcing `sealedTurns`, which the parity cases do not cover. Same parity
+  cases; the version exists so a consumer pinning the package can pin a corpus with the same
+  number.
+
 - `0.3.16` is the `0.3.15` parity surface with `workspaceId` on the task creation and on the
   message, for the workspace whose included AI pays for the chat, which the parity cases do not
   cover. Same parity cases; the version exists so a consumer pinning the package can pin a corpus
