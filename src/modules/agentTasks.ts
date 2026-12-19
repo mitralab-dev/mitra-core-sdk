@@ -1,3 +1,4 @@
+import { AgentTaskTurnError, SEALED_TURN_UNSUPPORTED } from "../agentTurnError"
 import { defaultSdkCoreErrorFactory, type SdkCoreErrorFactory } from "../errors"
 import { encodePathSegment } from "../path"
 import {
@@ -141,6 +142,13 @@ export function createAgentTasksModule(
       )
     },
     async sendInput(id, input) {
+      // The Copilot drops `sealed`, and the box would run the turn open.
+      if (input.type === "message" && input.sealed) {
+        throw new AgentTaskTurnError(
+          "The sealed Agent message was not sent: the Copilot cannot seal a turn; send it on the box channel of a session.",
+          SEALED_TURN_UNSUPPORTED,
+        )
+      }
       expectEmpty(
         await transport.request<unknown>(`${path(id)}/inputs`, { method: "POST", body: input }),
         "Agent task input response",

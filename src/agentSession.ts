@@ -7,7 +7,7 @@ import {
   type AgentDirectChannelOptions,
   type ReplayingConnection,
 } from "./agentChannel"
-import { AgentTaskTurnError } from "./agentTurnError"
+import { AgentTaskTurnError, SEALED_TURN_UNSUPPORTED } from "./agentTurnError"
 import type { AgentTasksModule } from "./modules/agentTasks"
 import {
   agentTurnCompactionOf,
@@ -183,6 +183,16 @@ export interface AgentSendOptions {
    */
   mode?: "queue" | "steer"
   /**
+   * The message is text from outside the chat (another agent's answer): its turn runs on the box
+   * without writes, network or web search, with only the Mitra MCP, and the next turn is normal
+   * again. It goes only to a box that announces `sealedTurns` on its hello. Without the box
+   * channel (a box still booting, the Copilot's path) or with a box that does not announce it, the
+   * message is refused with `AgentTaskTurnError` code `SEALED_TURN_UNSUPPORTED` and never runs
+   * open. A message never steers across the seal: sealed during an open turn, or open during a
+   * sealed turn, the box queues it behind that turn; sealed into a sealed turn it follows `mode`.
+   */
+  sealed?: boolean
+  /**
    * The id to send the message with, in place of a new one: for a layer that held the message
    * before it reached the session and already showed the person this id. It must not have gone
    * out before, since the Copilot does not dedupe by it.
@@ -212,7 +222,7 @@ export interface AgentBackgroundTask {
   childThreadId?: string
 }
 
-export interface AgentQueueItem extends Omit<AgentSendOptions, "clientMessageId"> {
+export interface AgentQueueItem extends Omit<AgentSendOptions, "clientMessageId" | "sealed"> {
   /** The `clientMessageId` the message went out with: what `send` returned for it. */
   id: string
   text: string
@@ -745,6 +755,7 @@ function messageInput(prompt: string, options: AgentSendOptions): AgentTaskInput
     ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
     ...(options.workspaceId != null ? { workspaceId: options.workspaceId } : {}),
     ...(options.mode ? { mode: options.mode } : {}),
+    ...(options.sealed ? { sealed: true } : {}),
   }
 }
 
@@ -1336,6 +1347,7 @@ class CoreAgentTaskSession implements AgentTaskSession {
       ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       ...(options.workspaceId != null ? { workspaceId: options.workspaceId } : {}),
       ...(options.mode ? { mode: options.mode } : {}),
+      ...(options.sealed ? { sealed: true } : {}),
       ...(options.clientMessageId ? { clientMessageId: options.clientMessageId } : {}),
     }
     if (this.isBusy()) {
@@ -1969,6 +1981,17 @@ class CoreAgentTaskSession implements AgentTaskSession {
     if (this._status === "streaming" || this._status === "cancelled") {
       return this.sendBehindRunningTurn(input, clientMessageId, handedOver, waiter)
     }
+    // Asked before the turn opens: a message sent while the box's hello is awaited waits behind
+    // this one, and a refusal here leaves it to open a turn of its own instead of failing with it.
+    if (input.type === "message" && input.sealed) {
+      try {
+        await this.dependencies.channel.sealable(this._taskId!)
+      } catch (error) {
+        this.settleSteers(() => undefined)
+        throw error
+      }
+      if (this.isClosed()) return this.handOverAfterClose(input, clientMessageId, waiter)
+    }
     this._content = ""
     this.recoveryUsed = false
     this.heardWithGaps = false
@@ -1986,8 +2009,53 @@ class CoreAgentTaskSession implements AgentTaskSession {
     const { admitted, echoed } = await this.handOver(input, this.openingMessageId)
     if (!echoed) this.openingAwaitsStart = false
     handedOver()
-    if (!(await admitted)) return false
+    let taken: Admission
+    try {
+      taken = await admitted
+    } catch (error) {
+      if (!this.sealedOpeningRefused(error, clientMessageId, waiter)) throw error
+      return false
+    }
+    if (!taken) return false
     this.acceptOnce(clientMessageId)
+    return true
+  }
+
+  // A sealed message refused before the box ran it fails alone: a message sent behind it may
+  // already be taken by the box into a turn of its own, which this session still follows.
+  private sealedOpeningRefused(
+    error: unknown,
+    clientMessageId: string,
+    waiter: TurnWaiter | undefined,
+  ): boolean {
+    if (!(error instanceof AgentTaskTurnError) || error.code !== SEALED_TURN_UNSUPPORTED) {
+      return false
+    }
+    if (this.openingMessageId === clientMessageId) {
+      this.openingMessageId = undefined
+      this.openingAwaitsStart = false
+      if (this.activeWaiter === waiter) this.activeWaiter = undefined
+      // The turn this session opened for it never ran. A message the box took already runs in a
+      // turn of its own; one not taken yet opens its own turn when the box takes it.
+      const untaken = this.steers.filter((pending) => !pending.taken)
+      this.steers = this.steers.filter((pending) => pending.taken)
+      this.strayedSteers.push(...untaken)
+      if (
+        this.steers.length === 0 &&
+        (this._status === "streaming" || this._status === "cancelled")
+      ) {
+        this.setStatus("idle")
+      }
+    } else {
+      // Another turn started first, which left this one waiting behind it, and that turn goes on.
+      const steered = [...this.steers, ...this.strayedSteers].find(
+        (pending) => pending.clientMessageId === clientMessageId,
+      )
+      if (!steered) return false
+      this.forgetSteer(steered)
+    }
+    waiter?.reject(error)
+    this.emitSendError(error)
     return true
   }
 
@@ -2658,6 +2726,13 @@ class CoreAgentTaskSession implements AgentTaskSession {
       ? null
       : this.dependencies.channel.send(this._taskId, boxInputOf(input), clientMessageId)
     if (direct) return { admitted: direct, echoed: true }
+    // The Copilot drops `sealed`, and the box would run the turn open.
+    if (input.type === "message" && input.sealed) {
+      throw new AgentTaskTurnError(
+        "The sealed Agent message was not sent: only the box channel can seal a turn, and it is not connected right now.",
+        SEALED_TURN_UNSUPPORTED,
+      )
+    }
     // Only the box knows T3's input requests and subagents; the Copilot would refuse the type.
     if (input.type === "runtime-request.respond") {
       throw new Error(
